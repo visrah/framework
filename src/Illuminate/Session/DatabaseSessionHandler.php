@@ -11,10 +11,11 @@ use Illuminate\Support\Carbon;
 use Illuminate\Support\InteractsWithTime;
 use RuntimeException;
 use SessionHandlerInterface;
+use SessionUpdateTimestampHandlerInterface;
 
 use function is_null;
 
-class DatabaseSessionHandler implements ExistenceAwareInterface, SessionHandlerInterface
+class DatabaseSessionHandler implements ExistenceAwareInterface, SessionHandlerInterface, SessionUpdateTimestampHandlerInterface
 {
     use InteractsWithTime;
 
@@ -151,6 +152,17 @@ class DatabaseSessionHandler implements ExistenceAwareInterface, SessionHandlerI
         }
 
         return $this->exists = true;
+    }
+
+    /**
+     * Refresh the activity time of an unchanged session without rewriting its payload.
+     *
+     * @param  string  $sessionId
+     * @param  string  $data
+     */
+    public function updateTimestamp($sessionId, $data): bool
+    {
+        return $this->getQuery()->where('id', $sessionId)->update(['last_activity' => $this->currentTime()]) > 0;
     }
 
     /**

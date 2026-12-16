@@ -5,8 +5,9 @@ namespace Illuminate\Session;
 use Illuminate\Contracts\Cache\Repository as CacheContract;
 use RuntimeException;
 use SessionHandlerInterface;
+use SessionUpdateTimestampHandlerInterface;
 
-class CacheBasedSessionHandler implements SessionHandlerInterface
+class CacheBasedSessionHandler implements SessionHandlerInterface, SessionUpdateTimestampHandlerInterface
 {
     /**
      * The cache repository instance.
@@ -80,6 +81,17 @@ class CacheBasedSessionHandler implements SessionHandlerInterface
     public function write($sessionId, $data): bool
     {
         return $this->cache->put($sessionId, $data, $this->minutes * 60);
+    }
+
+    /**
+     * Extend the lifetime of an unchanged session without sending its data again.
+     *
+     * @param  string  $sessionId
+     * @param  string  $data
+     */
+    public function updateTimestamp($sessionId, $data): bool
+    {
+        return (bool) $this->cache->touch($sessionId, $this->minutes * 60);
     }
 
     /**

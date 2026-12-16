@@ -107,4 +107,21 @@ class CacheBasedSessionHandlerTest extends TestCase
 
         $this->assertSame($this->cache, $cacheInstance);
     }
+
+    public function test_update_timestamp_extends_an_existing_session_without_changing_it()
+    {
+        Carbon::setTestNow(Carbon::create(2026, 1, 1, 12));
+        $this->sessionHandler->write('abc', 'payload');
+
+        Carbon::setTestNow(Carbon::create(2026, 1, 1, 12, 8));
+        $this->assertTrue($this->sessionHandler->updateTimestamp('abc', 'payload'));
+
+        Carbon::setTestNow(Carbon::create(2026, 1, 1, 12, 15));
+        $this->assertSame('payload', $this->sessionHandler->read('abc'));
+    }
+
+    public function test_update_timestamp_reports_a_missing_session()
+    {
+        $this->assertFalse($this->sessionHandler->updateTimestamp('missing', 'payload'));
+    }
 }

@@ -171,7 +171,7 @@ Other settings are off by default and change behavior only when you turn them on
 
 | Setting | Description |
 | --- | --- |
-| `session.lazy_write` (`SESSION_LAZY_WRITE`) | When a request leaves the session unchanged, only refresh its lifetime instead of writing the payload again. Works with the file driver. If two requests change the same session at once, the last write wins either way. |
+| `session.lazy_write` (`SESSION_LAZY_WRITE`) | When a request leaves the session unchanged, only refresh its lifetime instead of writing the payload again. Works with the file, cache (including Redis) and database drivers. If two requests change the same session at once, the last write wins either way. |
 | `session.skip_unchanged_xsrf_cookie` | Do not send the XSRF cookie again when its value has not changed. The cookie's expiry then no longer moves forward on each response. |
 | `app.maintenance.cache_seconds` | Reuse the result of the maintenance mode file check for this many seconds in a long-running worker. `php artisan down` can take that long to apply. |
 | `queue.interruption_poll_interval` | Check the restart signal and paused queues at most once per this many seconds instead of after every job. |
