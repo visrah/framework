@@ -81,6 +81,17 @@ The same scenarios against a real MySQL 8.0 server on the loopback interface sho
 
 Prepared reads help `find()` by about 12 percent on MySQL and make no measurable difference elsewhere, and the raw query is slightly slower with them, so they stay off by default. Because every query also waits on the network and on MySQL, the wall-clock gain per request is smaller than these CPU figures suggest.
 
+Under Octane with FrankenPHP (one core for the server, MySQL on a second core, the load generator on two others, two workers), the same application gave these results, 30 seconds per route at 32 connections:
+
+| Route | Laravel 13.x (`bc2c3c7`) | FastLara |
+| --- | ---: | ---: |
+| JSON hello | 936 req/s | 1,123 req/s |
+| `find()` and a JSON resource | 578 req/s | 723 req/s |
+| One raw query | 696 req/s | 837 req/s |
+| 50 rows with eager loading | 167 req/s | 388 req/s |
+
+A 21 minute run of a mixed load (45 percent `find()`, 25 percent hello, 15 percent raw query, 15 percent 50-row list) on the same setup served 853,556 requests, an average of 677 req/s, with no errors, a 99th percentile latency of 63 ms and memory growing from 133 MB to 146 MB with no recycling of workers. A bare FrankenPHP worker that returns a fixed string reaches about 15,000 req/s on the same core, so most of the gap between these figures and the in-process ones above is Octane and the HTTP layer, not the framework. These figures are well short of 3,000 req/s on one core with a database behind the routes.
+
 On a single CPU, 3,000 requests per second leaves about 330 µs for the whole request, including the web server and the database. Of the routes above, plain JSON, a single raw query, `find()` with a resource and a validated POST fit inside that in PHP alone. A page that loads 50 rows with eager loading does not, at roughly 900 requests per second per core. Your own code, the database and the web server come on top of these figures.
 
 The web page figure depends on the disk. FastLara rewrites session and file cache entries in place under a lock, which is about 180 µs faster per write than Laravel's rewrite on ext4. Cookie, array or Redis sessions do not need that change.
