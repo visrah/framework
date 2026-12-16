@@ -97,7 +97,7 @@ class DatabaseMySqlConnectionTest extends MySqlTestCase
             $this->assertSame([], $cache->getValue($connection));
 
             $connection->table(self::TABLE)->where(self::FLOAT_COL, 123)->first();
-            $connection->unprepared('select 1');
+            $connection->unprepared('set @fastlara_flush_check = 1');
             $this->assertSame([], $cache->getValue($connection));
 
             $connection->table(self::TABLE)->where(self::FLOAT_COL, 123)->first();
