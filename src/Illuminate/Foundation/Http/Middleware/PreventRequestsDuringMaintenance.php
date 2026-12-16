@@ -57,56 +57,53 @@ class PreventRequestsDuringMaintenance
      */
     public function handle($request, Closure $next)
     {
-        if ($this->inExceptArray($request)) {
+        // Checking the maintenance mode first avoids matching the excluded paths while the application is up...
+        if (! $this->app->maintenanceMode()->active() || $this->inExceptArray($request)) {
             return $next($request);
         }
 
-        if ($this->app->maintenanceMode()->active()) {
-            try {
-                $data = $this->app->maintenanceMode()->data();
-            } catch (ErrorException|TypeError $exception) {
-                if (! $this->app->maintenanceMode()->active()) {
-                    return $next($request);
-                }
-
-                throw $exception;
-            }
-
-            if (is_string($data['secret'] ?? null) && hash_equals($data['secret'], $request->path())) {
-                return $this->bypassResponse($data['secret']);
-            }
-
-            if ($this->hasValidBypassCookie($request, $data)) {
+        try {
+            $data = $this->app->maintenanceMode()->data();
+        } catch (ErrorException|TypeError $exception) {
+            if (! $this->app->maintenanceMode()->active()) {
                 return $next($request);
             }
 
-            if (isset($data['redirect']) && ! $request->expectsJson()) {
-                $path = $data['redirect'] === '/'
-                    ? $data['redirect']
-                    : trim($data['redirect'], '/');
+            throw $exception;
+        }
 
-                if ($request->path() !== $path) {
-                    return redirect($path);
-                }
+        if (is_string($data['secret'] ?? null) && hash_equals($data['secret'], $request->path())) {
+            return $this->bypassResponse($data['secret']);
+        }
+
+        if ($this->hasValidBypassCookie($request, $data)) {
+            return $next($request);
+        }
+
+        if (isset($data['redirect']) && ! $request->expectsJson()) {
+            $path = $data['redirect'] === '/'
+                ? $data['redirect']
+                : trim($data['redirect'], '/');
+
+            if ($request->path() !== $path) {
+                return redirect($path);
             }
+        }
 
-            if (isset($data['template']) && ! $request->expectsJson()) {
-                return response(
-                    $data['template'],
-                    $data['status'] ?? 503,
-                    $this->getHeaders($data)
-                );
-            }
-
-            throw new HttpException(
+        if (isset($data['template']) && ! $request->expectsJson()) {
+            return response(
+                $data['template'],
                 $data['status'] ?? 503,
-                'Service Unavailable',
-                null,
                 $this->getHeaders($data)
             );
         }
 
-        return $next($request);
+        throw new HttpException(
+            $data['status'] ?? 503,
+            'Service Unavailable',
+            null,
+            $this->getHeaders($data)
+        );
     }
 
     /**

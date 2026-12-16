@@ -33,7 +33,7 @@ class Response extends SymfonyResponse
         if (method_exists($this, 'setHeaders') || property_exists(SymfonyResponse::class, 'writingHeaders')) {
             parent::__construct('', $status, new ResponseHeaderBag($headers));
         } else {
-            $this->headers = new ResponseHeaderBag($headers);
+            $this->headers = $headers === [] ? self::newEmptyHeaderBag() : new ResponseHeaderBag($headers);
             $this->setStatusCode($status);
             $this->setProtocolVersion('1.0');
         }

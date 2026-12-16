@@ -13,11 +13,19 @@ use Illuminate\Foundation\Http\Middleware\Concerns\ExcludesPaths;
 use Illuminate\Http\Exceptions\OriginMismatchException;
 use Illuminate\Session\TokenMismatchException;
 use Illuminate\Support\Arr;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\InteractsWithTime;
+use ReflectionMethod;
 use Symfony\Component\HttpFoundation\Cookie;
 
+use function floor;
+use function hash_equals;
 use function in_array;
+use function is_float;
+use function is_int;
 use function is_string;
+use function microtime;
+use function time;
 
 class PreventRequestForgery
 {
@@ -74,6 +82,13 @@ class PreventRequestForgery
     protected static $originOnly = false;
 
     /**
+     * Whether each middleware class keeps the stock methods that compute the cookie expiration.
+     *
+     * @var array<class-string, bool>
+     */
+    private static $computesCookieExpiration = [];
+
+    /**
      * Create a new middleware instance.
      */
     public function __construct(Application $app, Encrypter $encrypter)
@@ -101,7 +116,7 @@ class PreventRequestForgery
             $this->tokensMatch($request)
         ) {
             return tap($next($request), function ($response) use ($request): void {
-                if ($this->shouldAddXsrfTokenCookie()) {
+                if ($this->shouldAddXsrfTokenCookie() && ! $this->xsrfTokenCookieIsCurrent($request)) {
                     $this->addCookieToResponse($request, $response);
                 }
             });
@@ -240,7 +255,7 @@ class PreventRequestForgery
         return new Cookie(
             'XSRF-TOKEN',
             $request->session()->token(),
-            $this->availableAt(60 * $config['lifetime']),
+            $this->cookieExpirationTime(60 * $config['lifetime']),
             $config['path'],
             $config['domain'],
             $config['secure'],
@@ -249,6 +264,47 @@ class PreventRequestForgery
             $config['same_site'] ?? null,
             $config['partitioned'] ?? false
         );
+    }
+
+    /**
+     * Get the UNIX timestamp the cookie expires at, after the given number of seconds.
+     *
+     * Without a mocked clock the timestamp is computed directly rather than through a Carbon instance.
+     *
+     * @param  mixed  $delay
+     * @return int
+     */
+    private function cookieExpirationTime($delay)
+    {
+        if ((is_int($delay) || is_float($delay)) && ! Carbon::hasTestNow() &&
+            (self::$computesCookieExpiration[static::class] ??=
+                (new ReflectionMethod($this, 'availableAt'))->class === self::class &&
+                (new ReflectionMethod($this, 'parseDateInterval'))->class === self::class)) {
+            return is_int($delay) ? time() + $delay : (int) floor(microtime(true) + $delay);
+        }
+
+        return $this->availableAt($delay);
+    }
+
+    /**
+     * Determine if the request already carries an XSRF-TOKEN cookie with the current token.
+     *
+     * Only applies when "session.skip_unchanged_xsrf_cookie" is enabled. The cookie is then
+     * not sent again, so its expiration is not extended by later responses.
+     *
+     * @param  \Illuminate\Http\Request  $request
+     * @return bool
+     */
+    private function xsrfTokenCookieIsCurrent($request)
+    {
+        if (! config('session.skip_unchanged_xsrf_cookie', false) || ! $request->hasSession()) {
+            return false;
+        }
+
+        $cookie = $request->cookies->get('XSRF-TOKEN');
+        $token = $request->session()->token();
+
+        return is_string($cookie) && is_string($token) && hash_equals($token, $cookie);
     }
 
     /**

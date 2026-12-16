@@ -2,6 +2,8 @@
 
 namespace Illuminate\Tests\Http\Middleware;
 
+use Illuminate\Config\Repository;
+use Illuminate\Container\Container;
 use Illuminate\Encryption\Encrypter;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Http\Middleware\PreventRequestForgery;
@@ -11,6 +13,7 @@ use Illuminate\Http\Response;
 use Illuminate\Session\ArraySessionHandler;
 use Illuminate\Session\Store;
 use Illuminate\Session\TokenMismatchException;
+use Illuminate\Support\Carbon;
 use JMac\Testing\Integrations\PHPUnit\VerifiesDoubles;
 use PHPUnit\Framework\TestCase;
 
@@ -18,9 +21,13 @@ class PreventRequestForgeryTest extends TestCase
 {
     use VerifiesDoubles;
 
+    protected $session = [];
+
     protected function tearDown(): void
     {
         PreventRequestForgery::flushState();
+
+        Container::setInstance(null);
     }
 
     public function test_same_origin_header_passes()
@@ -160,6 +167,86 @@ class PreventRequestForgeryTest extends TestCase
         return $request;
     }
 
+    public function test_xsrf_cookie_expires_after_the_session_lifetime()
+    {
+        $this->withConfig(['lifetime' => 30]);
+
+        // Other tests in the same process may leave a frozen "now" behind.
+        Carbon::setTestNow();
+
+        $before = time();
+        $cookie = $this->xsrfCookie($this->createRequest([], 'test-token'));
+
+        $this->assertSame('test-token', $cookie->getValue());
+        $this->assertGreaterThanOrEqual($before + 1800, $cookie->getExpiresTime());
+        $this->assertLessThanOrEqual(time() + 1800, $cookie->getExpiresTime());
+    }
+
+    public function test_xsrf_cookie_expiration_follows_the_mocked_clock()
+    {
+        $this->withConfig(['lifetime' => 30]);
+
+        Carbon::setTestNow(Carbon::create(2001, 2, 3, 4, 5, 6, 'UTC'));
+
+        try {
+            $cookie = $this->xsrfCookie($this->createRequest([], 'test-token'));
+        } finally {
+            Carbon::setTestNow();
+        }
+
+        $this->assertSame(Carbon::create(2001, 2, 3, 4, 35, 6, 'UTC')->getTimestamp(), $cookie->getExpiresTime());
+    }
+
+    public function test_unchanged_xsrf_cookie_is_sent_again_by_default()
+    {
+        $this->withConfig(['lifetime' => 30]);
+
+        $request = $this->createRequest([], 'test-token');
+        $request->cookies->set('XSRF-TOKEN', 'test-token');
+
+        $this->assertNotNull($this->xsrfCookie($request));
+    }
+
+    public function test_unchanged_xsrf_cookie_may_be_skipped_when_configured()
+    {
+        $this->withConfig(['lifetime' => 30, 'skip_unchanged_xsrf_cookie' => true]);
+
+        $request = $this->createRequest([], 'test-token');
+        $request->cookies->set('XSRF-TOKEN', 'test-token');
+        $this->assertNull($this->xsrfCookie($request));
+
+        $request = $this->createRequest([], 'test-token');
+        $request->cookies->set('XSRF-TOKEN', 'stale-token');
+        $this->assertSame('test-token', $this->xsrfCookie($request)->getValue());
+
+        $this->assertSame('test-token', $this->xsrfCookie($this->createRequest([], 'test-token'))->getValue());
+    }
+
+    protected function xsrfCookie(Request $request)
+    {
+        $app = new Application;
+        $app->instance('config', new Repository(['session' => $this->session + [
+            'path' => '/', 'domain' => null, 'secure' => false, 'same_site' => 'lax',
+        ]]));
+
+        $middleware = new PreventRequestForgeryWithCookieTestStub($app, new Encrypter(str_repeat('a', 16)));
+
+        $response = $middleware->handle($request, fn (): Response => new Response('OK'));
+
+        foreach ($response->headers->getCookies() as $cookie) {
+            if ($cookie->getName() === 'XSRF-TOKEN') {
+                return $cookie;
+            }
+        }
+
+        return null;
+    }
+
+    protected function withConfig(array $session): void
+    {
+        $this->session = $session;
+    }
+
     protected function createMiddleware()
     {
         return new PreventRequestForgeryTestStub(
@@ -173,6 +260,14 @@ class PreventRequestForgeryTestStub extends PreventRequestForgery
 {
     protected $addHttpCookie = false;
 
+    protected function runningUnitTests()
+    {
+        return false;
+    }
+}
+
+class PreventRequestForgeryWithCookieTestStub extends PreventRequestForgery
+{
     protected function runningUnitTests()
     {
         return false;

@@ -26,6 +26,31 @@ class HttpResponseTest extends TestCase
 {
     use VerifiesDoubles;
 
+    public function testResponsesWithoutHeadersHaveIndependentDefaultHeaders()
+    {
+        $first = new Response('a');
+        $second = new Response(['b' => 1]);
+        $first->headers->set('X-First', 'yes');
+        $first->headers->remove('Date');
+
+        $expected = new \Symfony\Component\HttpFoundation\Response;
+        $expected->headers->set('Content-Type', 'application/json');
+
+        $this->assertFalse($second->headers->has('X-First'));
+        $this->assertTrue($second->headers->has('Date'));
+        $this->assertSame($expected->headers->allPreserveCase(), $second->headers->allPreserveCase());
+        $this->assertSame('{"b":1}', $second->getContent());
+
+        $before = time();
+        $third = new Response;
+        $after = time();
+
+        $this->assertContains($third->headers->get('Date'), [
+            gmdate('D, d M Y H:i:s', $before).' GMT',
+            gmdate('D, d M Y H:i:s', $after).' GMT',
+        ]);
+    }
+
     public function testConstructorInitializesHeadersWithoutDeprecation()
     {
         $deprecations = [];

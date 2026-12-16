@@ -4,11 +4,17 @@ namespace Illuminate\Http;
 
 use Illuminate\Http\Exceptions\HttpResponseException;
 use Symfony\Component\HttpFoundation\HeaderBag;
+use Symfony\Component\HttpFoundation\Response as SymfonyResponse;
+use Symfony\Component\HttpFoundation\ResponseHeaderBag;
 use Throwable;
 
 use function func_get_args;
 use function function_exists;
+use function gmdate;
 use function is_string;
+use function method_exists;
+use function property_exists;
+use function time;
 
 trait ResponseTrait
 {
@@ -25,6 +31,43 @@ trait ResponseTrait
      * @var \Throwable|null
      */
     public $exception;
+
+    /**
+     * Create the header bag of a response constructed without headers.
+     *
+     * A header bag built without headers only differs by the second in its "Date"
+     * header, so one built during the current second is copied instead of
+     * building and parsing the default headers again.
+     */
+    private static function newEmptyHeaderBag(): ResponseHeaderBag
+    {
+        static $prototype = null, $second = null;
+
+        $now = time();
+
+        if ($now !== $second) {
+            $bag = new ResponseHeaderBag;
+
+            if ($bag->get('Date') !== gmdate('D, d M Y H:i:s', $now).' GMT') {
+                return $bag;
+            }
+
+            [$prototype, $second] = [$bag, $now];
+        }
+
+        return clone $prototype;
+    }
+
+    /**
+     * Determine if the Symfony response constructor only assigns a header bag, content, status and protocol version.
+     */
+    private static function hasPlainSymfonyConstructor(): bool
+    {
+        static $plain = null;
+
+        return $plain ??= ! method_exists(SymfonyResponse::class, 'setHeaders') &&
+            ! property_exists(SymfonyResponse::class, 'writingHeaders');
+    }
 
     /**
      * Get the status code for the response.

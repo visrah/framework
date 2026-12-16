@@ -2,6 +2,7 @@
 
 namespace Illuminate\Http;
 
+use ArrayObject;
 use Illuminate\Contracts\Support\Arrayable;
 use Illuminate\Contracts\Support\Jsonable;
 use Illuminate\Support\Traits\Macroable;
@@ -30,7 +31,19 @@ class JsonResponse extends BaseJsonResponse
     {
         $this->encodingOptions = $options;
 
-        parent::__construct($data, $status, $headers, $json);
+        if ($headers !== [] || $json || ! self::hasPlainSymfonyConstructor()) {
+            parent::__construct($data, $status, $headers, $json);
+
+            return;
+        }
+
+        // The same steps as the Symfony constructors, starting from a copied empty header bag...
+        $this->headers = self::newEmptyHeaderBag();
+        $this->setContent('');
+        $this->setStatusCode($status);
+        $this->setProtocolVersion('1.0');
+
+        $this->setData($data ?? new ArrayObject);
     }
 
     /**

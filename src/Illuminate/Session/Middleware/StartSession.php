@@ -8,12 +8,18 @@ use Illuminate\Http\Request;
 use Illuminate\Routing\Route;
 use Illuminate\Session\SessionManager;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\DateFactory;
 use Illuminate\Support\Facades\Date;
+use ReflectionMethod;
 use Symfony\Component\HttpFoundation\Cookie;
 use Symfony\Component\HttpFoundation\Response;
 
 use function call_user_func;
+use function floor;
+use function is_int;
 use function is_null;
+use function microtime;
+use function time;
 
 class StartSession
 {
@@ -30,6 +36,13 @@ class StartSession
      * @var callable|null
      */
     protected $cacheFactoryResolver;
+
+    /**
+     * Whether each middleware class computes the cookie expiration with the stock methods.
+     *
+     * @var array<class-string, bool>
+     */
+    private static $computesCookieExpiration = [];
 
     /**
      * Create a new session middleware.
@@ -210,7 +223,7 @@ class StartSession
             $response->headers->setCookie(new Cookie(
                 $session->getName(),
                 $session->getId(),
-                $this->getCookieExpirationDate(),
+                $this->cookieExpirationTime($config),
                 $config['path'],
                 $config['domain'],
                 $config['secure'],
@@ -257,6 +270,61 @@ class StartSession
             : Date::instance(
                 Carbon::now()->addSeconds($this->getSessionLifetimeInSeconds())
             );
+    }
+
+    /**
+     * Get the session cookie expiration as the cookie will store it.
+     *
+     * The cookie only keeps the expiration timestamp, so without a mocked clock
+     * or a date handler that could change the date, it is computed directly.
+     *
+     * @return \DateTimeInterface|int
+     */
+    private function cookieExpirationTime(array $config)
+    {
+        if (! (self::$computesCookieExpiration[static::class] ??= $this->keepsStockExpirationMethods()) ||
+            Carbon::hasTestNow() || ! self::usesDefaultDateHandler()) {
+            return $this->getCookieExpirationDate();
+        }
+
+        if ($config['expire_on_close']) {
+            return 0;
+        }
+
+        $seconds = ($config['lifetime'] ?? null) * 60;
+
+        return is_int($seconds) ? time() + $seconds : (int) floor(microtime(true) + $seconds);
+    }
+
+    /**
+     * Determine if the middleware class keeps the stock cookie expiration methods.
+     */
+    private function keepsStockExpirationMethods(): bool
+    {
+        return (new ReflectionMethod($this, 'getCookieExpirationDate'))->class === self::class &&
+            (new ReflectionMethod($this, 'getSessionLifetimeInSeconds'))->class === self::class;
+    }
+
+    /**
+     * Determine if dates are created by the default date factory without a custom handler.
+     */
+    private static function usesDefaultDateHandler(): bool
+    {
+        $factory = Date::getFacadeRoot();
+
+        if ($factory === null || $factory::class !== DateFactory::class) {
+            return false;
+        }
+
+        static $handlers = null;
+
+        $handlers ??= \Closure::bind(
+            static fn (): bool => DateFactory::$dateClass === null && DateFactory::$callable === null && DateFactory::$factory === null,
+            null,
+            DateFactory::class
+        );
+
+        return $handlers();
     }
 
     /**

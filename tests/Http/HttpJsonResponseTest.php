@@ -108,6 +108,39 @@ class HttpJsonResponseTest extends TestCase
 
         $this->assertSame('bar', $response->getData()->foo);
     }
+
+    public function testResponsesWithoutHeadersHaveIndependentDefaultHeaders()
+    {
+        $first = new JsonResponse(['a' => 1]);
+        $second = new JsonResponse;
+        $first->headers->set('X-First', 'yes');
+        $first->setCache(['max_age' => 10, 'public' => true]);
+
+        $expected = new \Symfony\Component\HttpFoundation\JsonResponse;
+
+        $this->assertSame('{}', $second->getContent());
+        $this->assertSame(200, $second->getStatusCode());
+        $this->assertSame('1.0', $second->getProtocolVersion());
+        $this->assertFalse($second->headers->has('X-First'));
+        $this->assertSame($expected->headers->allPreserveCase(), $second->headers->allPreserveCase());
+        $this->assertSame((string) $expected->headers, (string) $second->headers);
+        $this->assertSame('max-age=10, public', $first->headers->get('Cache-Control'));
+        $this->assertSame('no-cache, private', $second->headers->get('Cache-Control'));
+    }
+
+    public function testResponsesWithoutHeadersAreDatedWhenCreated()
+    {
+        $before = time();
+        $response = new JsonResponse(['a' => 1], 201, [], JSON_PRETTY_PRINT);
+        $after = time();
+
+        $this->assertContains($response->headers->get('Date'), [
+            gmdate('D, d M Y H:i:s', $before).' GMT',
+            gmdate('D, d M Y H:i:s', $after).' GMT',
+        ]);
+        $this->assertSame(201, $response->getStatusCode());
+        $this->assertSame("{\n    \"a\": 1\n}", $response->getContent());
+    }
 }
 
 class JsonResponseTestJsonableObject implements Jsonable
