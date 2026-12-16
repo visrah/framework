@@ -277,6 +277,11 @@ class ValidationRuleParser
     /**
      * Recursively collect expanded keys for simple wildcard segments.
      *
+     * Keep this method free of int and float locals that are assigned before the
+     * recursive call. On PHP 8.3 the tracing JIT can close a trace at the recursive
+     * call and then leave such a local unset in the callee frame, which surfaces
+     * as "Undefined variable" (see f840346).
+     *
      * @param  list<string>  $segments
      * @param  list<int|string>  $keys
      */
