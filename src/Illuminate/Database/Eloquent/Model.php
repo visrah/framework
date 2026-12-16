@@ -13,6 +13,7 @@ use Illuminate\Contracts\Routing\UrlRoutable;
 use Illuminate\Contracts\Support\Arrayable;
 use Illuminate\Contracts\Support\CanBeEscapedWhenCastToString;
 use Illuminate\Contracts\Support\Jsonable;
+use Illuminate\Database\Connection as DatabaseConnection;
 use Illuminate\Database\ConnectionResolverInterface as Resolver;
 use Illuminate\Database\Eloquent\Attributes\Boot;
 use Illuminate\Database\Eloquent\Attributes\Connection;
@@ -1114,6 +1115,61 @@ abstract class Model implements Arrayable, ArrayAccess, CanBeEscapedWhenCastToSt
         $model->fireModelEvent('retrieved', false);
 
         return $model;
+    }
+
+    /**
+     * Get the instance that forwarding hydrate() to a new query of this model would
+     * hydrate rows with, when that query would be a stock builder that is only
+     * created to make this instance. Returns null when the call has to be forwarded.
+     *
+     * @internal
+     */
+    public function newHydrationInstance(): ?self
+    {
+        static $forwards = [];
+        static $connections = [];
+
+        $class = static::class;
+
+        if (! isset($forwards[$class])) {
+            $forwards[$class] = ! method_exists($class, 'hydrate');
+
+            foreach ([
+                '__call', 'relationResolver', 'forwardCallTo', 'newQuery', 'newQueryWithoutScopes', 'newModelQuery',
+                'newEloquentBuilder', 'resolveCustomBuilderClass', 'newBaseQueryBuilder', 'registerGlobalScopes',
+                'getGlobalScopes',
+            ] as $method) {
+                if ((new ReflectionMethod($class, $method))->getDeclaringClass()->getName() !== self::class) {
+                    $forwards[$class] = false;
+
+                    break;
+                }
+            }
+        }
+
+        if (! $forwards[$class] || static::$builder !== Builder::class ||
+            $this->with !== [] || $this->withCount !== [] ||
+            (static::$relationResolvers !== [] && $this->relationResolver($class, 'hydrate')) ||
+            $this->resolveCustomBuilderClass()) {
+            return null;
+        }
+
+        // Registering a global scope only runs code when the scope extends the builder.
+        foreach (static::$globalScopes[$class] ?? [] as $scope) {
+            if (! $scope instanceof Closure && $scope::class !== SoftDeletingScope::class &&
+                method_exists($scope, 'extend')) {
+                return null;
+            }
+        }
+
+        $connection = $this->getConnection();
+
+        if (! ($connections[$connection::class] ??= $connection instanceof DatabaseConnection &&
+            (new ReflectionMethod($connection, 'query'))->getDeclaringClass()->getName() === DatabaseConnection::class)) {
+            return null;
+        }
+
+        return $this->newInstance()->setConnection($connection->getName());
     }
 
     /**

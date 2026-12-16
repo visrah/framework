@@ -5,9 +5,11 @@ namespace Illuminate\Tests\Support;
 use BadMethodCallException;
 use Carbon\Carbon as BaseCarbon;
 use Carbon\CarbonImmutable as BaseCarbonImmutable;
+use DateTime;
 use DateTimeInterface;
 use Illuminate\Support\Carbon;
 use PHPUnit\Framework\TestCase;
+use ReflectionMethod;
 
 class SupportCarbonTest extends TestCase
 {
@@ -151,5 +153,119 @@ class SupportCarbonTest extends TestCase
 
         $carbon = Carbon::parse('2026-05-31');
         $this->assertSame('2026-04-30', $carbon->minus(months: 1, overflow: false)->toDateString());
+    }
+
+    public function testToIsoStringMatchesCarbon(): void
+    {
+        $base = new ReflectionMethod(BaseCarbon::class, 'toISOString');
+
+        $dates = [
+            Carbon::create(2026, 1, 1, 0, 0, 0, 'UTC'),
+            Carbon::create(2024, 3, 10, 2, 30, 0, 'America/New_York')->setMicrosecond(123456),
+            Carbon::create(2024, 11, 3, 1, 30, 0, 'America/New_York')->setMicrosecond(999999),
+            Carbon::create(1969, 12, 31, 23, 59, 59, 'Asia/Kolkata')->setMicrosecond(1),
+            Carbon::create(999, 1, 2, 3, 4, 5, '+05:30'),
+            Carbon::create(1, 1, 1, 0, 0, 0, '+14:00'),
+            Carbon::create(9999, 12, 31, 23, 59, 59, '-11:00'),
+            Carbon::create(10000, 1, 1, 0, 0, 0, '+14:00'),
+            Carbon::create(12345, 6, 7, 8, 9, 10, 'UTC'),
+            Carbon::create(2020, 1, 1, 0, 0, 0, 'UTC')->setYear(-5),
+            Carbon::create(2020, 1, 1, 0, 0, 0, 'UTC')->setYear(0),
+            Carbon::createFromTimestamp(1700000000.5, 'Pacific/Chatham'),
+        ];
+
+        foreach ($dates as $date) {
+            $state = $date->format('Y-m-d H:i:s.u e');
+
+            $this->assertSame($base->invoke($date), $date->toISOString());
+            $this->assertSame($base->invoke($date, true), $date->toISOString(true));
+            $this->assertSame($base->invoke($date), $date->toJSON());
+            $this->assertSame($state, $date->format('Y-m-d H:i:s.u e'));
+        }
+
+        $this->assertSame('2026-01-01T00:00:00.000000Z', Carbon::create(2026, 1, 1, 0, 0, 0, 'UTC')->toISOString());
+        $this->assertSame('2024-03-10T07:30:00.123456Z', $dates[1]->toISOString());
+        $this->assertNull($dates[10]->toISOString());
+    }
+
+    public function testToIsoStringOfSubclassUsesOverriddenFormatting(): void
+    {
+        $date = new class('2026-01-01 00:00:00', 'UTC') extends Carbon
+        {
+            public function isoFormat(string $format, ?string $originalFormat = null): string
+            {
+                return 'custom';
+            }
+        };
+
+        $this->assertSame('custom', $date->toISOString());
+    }
+
+    public function testCreateFromDatabaseFormatMatchesCreateFromFormat(): void
+    {
+        Carbon::setTestNow();
+
+        $timezone = date_default_timezone_get();
+
+        try {
+            foreach (['UTC', 'America/New_York', 'Asia/Kolkata'] as $zone) {
+                date_default_timezone_set($zone);
+
+                foreach (['2026-01-01 00:00:00', '2024-03-10 02:30:00', '2024-11-03 01:30:00', '0001-01-01 00:00:00', '9999-12-31 23:59:59', '2026-01-01 00:00:00'] as $value) {
+                    $expected = Carbon::createFromFormat('Y-m-d H:i:s', $value);
+                    $actual = Carbon::createFromDatabaseFormat($value);
+
+                    $this->assertSame(Carbon::class, $actual::class);
+                    $this->assertEquals($expected, $actual);
+                    $this->assertSame(serialize($expected), serialize($actual));
+                    $this->assertSame($expected->format('c u e U'), $actual->format('c u e U'));
+                    $this->assertSame($zone, $actual->getTimezone()->getName());
+                    $this->assertFalse(Carbon::getLastErrors());
+
+                    // Every call returns its own instance, which can be changed like any other date.
+                    $actual->year = 2000;
+                    $actual->addDay();
+                    $this->assertSame($expected->format('c u e U'), Carbon::createFromDatabaseFormat($value)->format('c u e U'));
+                }
+            }
+        } finally {
+            date_default_timezone_set($timezone);
+        }
+    }
+
+    public function testCreateFromDatabaseFormatLeavesOtherValuesToCarbon(): void
+    {
+        Carbon::setTestNow();
+
+        foreach (['2024-02-30 00:00:00', '2024-13-01 00:00:00', '2024-01-01 24:00:00', '2024-01-01 00:00:60', '2024-01-01', '2024-01-01T00:00:00', "2024-01-01 00:00:00\n", '2024-01-01 00:00:00.000000', '0000-00-00 00:00:00', ''] as $value) {
+            $this->assertNull(Carbon::createFromDatabaseFormat($value), $value);
+        }
+
+        $this->assertNotNull(Carbon::createFromDatabaseFormat('2024-01-01 00:00:00'));
+
+        Carbon::setTestNow('2020-05-05 05:05:05');
+        $this->assertNull(Carbon::createFromDatabaseFormat('2024-01-01 00:00:00'));
+        Carbon::setTestNow();
+
+        $subclass = new class extends Carbon {};
+        $this->assertNull($subclass::createFromDatabaseFormat('2024-01-01 00:00:00'));
+    }
+
+    public function testCreateFromDatabaseFormatClearsParserErrorsLikeCarbon(): void
+    {
+        Carbon::setTestNow();
+
+        Carbon::createFromDatabaseFormat('2024-01-01 00:00:00');
+
+        // An invalid day leaves a parser warning behind, which parsing the next date clears.
+        Carbon::createFromFormat('Y-m-d H:i:s', '2024-02-30 00:00:00');
+        $this->assertNotFalse(Carbon::getLastErrors());
+        $this->assertNotFalse(DateTime::getLastErrors());
+
+        $date = Carbon::createFromDatabaseFormat('2024-01-01 00:00:00');
+
+        $this->assertSame('2024-01-01 00:00:00', $date->toDateTimeString());
+        $this->assertFalse(Carbon::getLastErrors());
+        $this->assertFalse(DateTime::getLastErrors());
     }
 }

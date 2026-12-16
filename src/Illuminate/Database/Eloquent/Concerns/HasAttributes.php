@@ -1433,6 +1433,8 @@ trait HasAttributes
                         if (is_scalar($value) && ($defaultPrimitiveCasts || in_array($castType, static::$primitiveCastTypes, true))) {
                             return (int) $value;
                         }
+                    } elseif ($castType === 'datetime') {
+                        return $this->asDateTime($value);
                     } elseif ($castType === 'bool' || $castType === 'boolean') {
                         if (is_scalar($value) && ($defaultPrimitiveCasts || in_array($castType, static::$primitiveCastTypes, true))) {
                             return (bool) $value;
@@ -1470,6 +1472,9 @@ trait HasAttributes
             } elseif ($value === null || ! $this->timestamps ||
                 ($key != static::CREATED_AT && $key != static::UPDATED_AT)) {
                 return $value;
+            } else {
+                // The model's timestamps are its only dates that have no cast.
+                return static::isIgnoringTimestamps(static::class) ? $value : $this->asDateTime($value);
             }
         }
 
@@ -2708,6 +2713,12 @@ trait HasAttributes
         // Finally, we will just assume this date is in the format used by default on
         // the database connection and use that format to create the Carbon object
         // that is returned back out to the developers after we convert it here.
+        if ($format === 'Y-m-d H:i:s' && is_string($value) &&
+            Date::getResolvedDateFactory()?->usesDefaultHandler() &&
+            ($date = Carbon::createFromDatabaseFormat($value)) !== null) {
+            return $date;
+        }
+
         try {
             $date = Date::createFromFormat($format, $value);
         } catch (InvalidArgumentException) {

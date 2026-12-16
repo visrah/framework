@@ -528,8 +528,17 @@ class Builder implements BuilderContract
      */
     public function hydrate(array $items)
     {
-        $instance = $this->newModelInstance();
+        return self::hydrateWith($this->newModelInstance(), $items);
+    }
 
+    /**
+     * Create a collection of models from plain arrays using the given model instance.
+     *
+     * @param  TModel  $instance
+     * @return \Illuminate\Database\Eloquent\Collection<int, TModel>
+     */
+    private static function hydrateWith(Model $instance, array $items)
+    {
         if ($items !== [] && self::hydrationMode() !== 'off' &&
             ($models = Model::hydrateScalarBatch($instance, $items)) !== null) {
             return $instance->newCollection($models);
@@ -986,9 +995,15 @@ class Builder implements BuilderContract
      */
     public function getModels($columns = ['*'])
     {
-        return $this->model->hydrate(
-            $this->query->get($columns)->all()
-        )->all();
+        $items = $this->query->get($columns)->all();
+
+        // A stock model would forward hydrate() to a new query that it only needs
+        // for the instance the rows are hydrated with.
+        if (($instance = $this->model->newHydrationInstance()) !== null) {
+            return self::hydrateWith($instance, $items)->all();
+        }
+
+        return $this->model->hydrate($items)->all();
     }
 
     /**
