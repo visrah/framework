@@ -392,13 +392,15 @@ class MySqlGrammar extends Grammar
      */
     protected function compileUpdateColumns(Builder $query, array $values)
     {
-        return (new Collection($values))->map(function ($value, $key) {
-            if ($this->isJsonSelector($key)) {
-                return $this->compileJsonUpdateColumn($key, $value);
-            }
+        $columns = [];
 
-            return $this->wrap($key).' = '.$this->parameter($value);
-        })->implode(', ');
+        foreach ($values as $key => $value) {
+            $columns[] = $this->isJsonSelector($key)
+                ? $this->compileJsonUpdateColumn($key, $value)
+                : $this->wrap($key).' = '.$this->parameter($value);
+        }
+
+        return implode(', ', $columns);
     }
 
     /**
@@ -502,12 +504,17 @@ class MySqlGrammar extends Grammar
     #[\Override]
     public function prepareBindingsForUpdate(array $bindings, array $values)
     {
-        $values = (new Collection($values))
-            ->reject(fn ($value, $column): bool => $this->isJsonSelector($column) && is_bool($value))
-            ->map(fn ($value) => is_array($value) ? json_encode($value) : $value)
-            ->all();
+        $prepared = [];
 
-        return parent::prepareBindingsForUpdate($bindings, $values);
+        foreach ($values as $column => $value) {
+            if ($this->isJsonSelector($column) && is_bool($value)) {
+                continue;
+            }
+
+            $prepared[$column] = is_array($value) ? json_encode($value) : $value;
+        }
+
+        return parent::prepareBindingsForUpdate($bindings, $prepared);
     }
 
     /**

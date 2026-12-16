@@ -468,15 +468,17 @@ class PostgresGrammar extends Grammar
      */
     protected function compileUpdateColumns(Builder $query, array $values)
     {
-        return (new Collection($values))->map(function ($value, $key) {
+        $columns = [];
+
+        foreach ($values as $key => $value) {
             $column = last(explode('.', $key));
 
-            if ($this->isJsonSelector($key)) {
-                return $this->compileJsonUpdateColumn($column, $value);
-            }
+            $columns[] = $this->isJsonSelector($key)
+                ? $this->compileJsonUpdateColumn($column, $value)
+                : $this->wrap($column).' = '.$this->parameter($value);
+        }
 
-            return $this->wrap($column).' = '.$this->parameter($value);
-        })->implode(', ');
+        return implode(', ', $columns);
     }
 
     /**
@@ -658,15 +660,17 @@ class PostgresGrammar extends Grammar
     #[\Override]
     public function prepareBindingsForUpdate(array $bindings, array $values)
     {
-        $values = (new Collection($values))->map(function ($value, $column) {
-            return is_array($value) || ($this->isJsonSelector($column) && ! $this->isExpression($value))
+        $resolved = [];
+
+        foreach ($values as $column => $value) {
+            $resolved[] = value(is_array($value) || ($this->isJsonSelector($column) && ! $this->isExpression($value))
                 ? json_encode($value)
-                : $value;
-        })->all();
+                : $value);
+        }
 
         $cleanBindings = Arr::except($bindings, 'select');
 
-        $values = Arr::flatten(array_map(fn ($value) => value($value), $values));
+        $values = Arr::flatten($resolved);
 
         return array_values(
             array_merge($values, Arr::flatten($cleanBindings))

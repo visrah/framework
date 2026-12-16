@@ -8669,37 +8669,42 @@ SQL;
                 $cachedSqls
             );
 
-            // 3. Bounded LRU eviction (MAX_PREPARED_READ_STATEMENTS = 32): hot entry survives while LRU entry is evicted.
+            // 3. Bounded LRU eviction (default limit 16): hot entry survives while LRU entry is evicted.
+            // Plain selects keep the cache; unprepared statements may change session state and clear it.
             $connection->select('select 1');
+            $this->assertNotSame([], $cache->getValue($connection));
+            $connection->unprepared('select 1');
             $this->assertSame([], $cache->getValue($connection));
 
-            for ($limit = 1; $limit <= 32; $limit++) {
+            for ($limit = 1; $limit <= 16; $limit++) {
                 $connection->table('items')->where('status', 'active')->limit($limit)->get();
             }
-            $this->assertCount(32, $cache->getValue($connection));
+            $this->assertCount(16, $cache->getValue($connection));
             $keys = array_keys($cache->getValue($connection));
             $firstKey = $keys[0];
             $secondKey = $keys[1];
 
             // Touch the oldest entry (limit 1) so it becomes MRU; limit 2 is now LRU.
             $connection->table('items')->where('status', 'active')->limit(1)->get();
-            // Insert entry #33 -> evicts limit 2, keeps limit 1.
-            $connection->table('items')->where('status', 'active')->limit(33)->get();
+            // Insert entry #17 -> evicts limit 2, keeps limit 1.
+            $connection->table('items')->where('status', 'active')->limit(17)->get();
 
             $afterEviction = array_keys($cache->getValue($connection));
-            $this->assertCount(32, $afterEviction);
+            $this->assertCount(16, $afterEviction);
             $this->assertContains($firstKey, $afterEviction);
             $this->assertNotContains($secondKey, $afterEviction);
 
-            // 4. Writes and DDL clear the cache without permanently disabling future caching.
+            // 4. Plain DML keeps the cache; DDL clears it without permanently disabling future caching.
             $connection->table('items')->insert([
                 'id' => 7, 'status' => 'active', 'author_id' => 1, 'score' => 99, 'deleted_at' => null,
             ]);
-            $this->assertSame([], $cache->getValue($connection));
+            $this->assertSame($afterEviction, array_keys($cache->getValue($connection)));
+            $connection->table('items')->where('id', 7)->update(['score' => 99]);
+            $this->assertSame($afterEviction, array_keys($cache->getValue($connection)));
 
             $top = $connection->table('items')->where('status', 'active')->orderBy('score', 'desc')->limit(1)->first();
             $this->assertSame(7, $top->id);
-            $this->assertCount(1, $cache->getValue($connection));
+            $this->assertCount(16, $cache->getValue($connection));
 
             // Schema change clears cache and next read observes new column.
             $connection->statement('alter table items add column tag text default "v2"');
@@ -8720,13 +8725,14 @@ SQL;
             $connection->table('items')->where('id', 1)->first();
             $this->assertCount(1, $cache->getValue($connection));
 
+            $cached = $cache->getValue($connection);
             $orRows = $connection->table('items')->where('id', 1)->orWhere('id', 2)->get();
             $this->assertCount(2, $orRows);
-            $this->assertSame([], $cache->getValue($connection));
+            $this->assertSame($cached, $cache->getValue($connection));
 
             $likeRows = $connection->table('items')->where('status', 'like', 'act%')->get();
             $this->assertGreaterThan(0, $likeRows->count());
-            $this->assertSame([], $cache->getValue($connection));
+            $this->assertSame($cached, $cache->getValue($connection));
 
             // 6. Fiber execution bypasses prepared read caching safely.
             $connection->table('items')->where('id', 1)->first();
@@ -8735,7 +8741,7 @@ SQL;
             $fiber->start();
             $fiberRow = $fiber->getReturn();
             $this->assertSame(2, $fiberRow->id);
-            $this->assertSame([], $cache->getValue($connection));
+            $this->assertSame($cached, $cache->getValue($connection));
 
             // 7. Split read/write connections (via setReadPdo) safely disable prepared read caching and honor sticky reads.
             $readWriteConnection = (new ConnectionFactory(new Container))->make([
@@ -8763,13 +8769,21 @@ SQL;
                 $readWriteConnection->disconnect();
             }
 
-            // 8. Direct getPdo() and disconnect() clear and permanently disable prepared read caching on that connection.
+            // 8. Direct getPdo() keeps caching, but attribute changes made through it are detected on the next read.
             $connection->table('items')->where('id', 1)->first();
             $this->assertCount(1, $cache->getValue($connection));
-            $connection->getPdo();
-            $this->assertSame([], $cache->getValue($connection));
+            $pdo = $connection->getPdo();
             $this->assertSame(1, $connection->table('items')->where('id', 1)->first()->id);
+            $this->assertCount(1, $cache->getValue($connection));
+            $this->assertTrue($connection->wantsPreparedReads());
+
+            $pdo->setAttribute(PDO::ATTR_CASE, PDO::CASE_UPPER);
+            $this->assertSame(1, $connection->table('items')->where('id', 1)->first()->ID);
             $this->assertSame([], $cache->getValue($connection));
+
+            $pdo->setAttribute(PDO::ATTR_CASE, PDO::CASE_NATURAL);
+            $this->assertSame(1, $connection->table('items')->where('id', 1)->first()->id);
+            $this->assertCount(1, $cache->getValue($connection));
         } finally {
             $connection?->disconnect();
 

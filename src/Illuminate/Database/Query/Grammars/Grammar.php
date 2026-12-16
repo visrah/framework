@@ -1604,9 +1604,13 @@ class Grammar extends BaseGrammar
      */
     protected function compileUpdateColumns(Builder $query, array $values)
     {
-        return (new Collection($values))
-            ->map(fn ($value, $key): string => $this->wrap($key).' = '.$this->parameter($value))
-            ->implode(', ');
+        $columns = [];
+
+        foreach ($values as $key => $value) {
+            $columns[] = $this->wrap($key).' = '.$this->parameter($value);
+        }
+
+        return implode(', ', $columns);
     }
 
     /**
@@ -1658,10 +1662,14 @@ class Grammar extends BaseGrammar
     {
         $cleanBindings = Arr::except($bindings, ['select', 'join']);
 
-        $values = Arr::flatten(array_map(fn ($value) => value($value), $values));
+        $resolved = [];
+
+        foreach ($values as $value) {
+            $resolved[] = value($value);
+        }
 
         return array_values(
-            array_merge($bindings['join'], $values, Arr::flatten($cleanBindings))
+            array_merge($bindings['join'], Arr::flatten($resolved), Arr::flatten($cleanBindings))
         );
     }
 

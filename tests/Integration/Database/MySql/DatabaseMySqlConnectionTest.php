@@ -39,7 +39,7 @@ class DatabaseMySqlConnectionTest extends MySqlTestCase
         Schema::drop(self::TABLE);
     }
 
-    public function testManagedPreparedReadsRebindValuesAndInvalidateOnRawAccess()
+    public function testManagedPreparedReadsRebindValuesAndInvalidateOnAttributeChanges()
     {
         DB::table(self::TABLE)->insert([
             [self::FLOAT_COL => 123],
@@ -87,13 +87,25 @@ class DatabaseMySqlConnectionTest extends MySqlTestCase
 
             $connection->disableQueryLog();
 
+            // Plain selects and DML keep the cache; unprepared statements clear it.
             $connection->select('select 1');
+            $this->assertCount(16, $cache->getValue($connection));
+            $connection->table(self::TABLE)->where(self::FLOAT_COL, 999)->update([self::FLOAT_COL => 999]);
+            $this->assertCount(16, $cache->getValue($connection));
+            $connection->unprepared('select 1');
             $this->assertSame([], $cache->getValue($connection));
 
             $connection->table(self::TABLE)->where(self::FLOAT_COL, 123)->first();
             $this->assertCount(1, $cache->getValue($connection));
 
-            $connection->getPdo();
+            // Transactions and public PDO access keep the cache enabled.
+            $connection->transaction(fn () => $connection->table(self::TABLE)->where(self::FLOAT_COL, 999)->delete());
+            $pdo = $connection->getPdo();
+            $this->assertEquals(456, $connection->table(self::TABLE)->where(self::FLOAT_COL, 456)->first()->{self::FLOAT_COL});
+            $this->assertCount(1, $cache->getValue($connection));
+
+            // Switching the shared PDO to emulated prepares is detected before the next cached read.
+            $pdo->setAttribute(PDO::ATTR_EMULATE_PREPARES, true);
             $this->assertEquals(456, $connection->table(self::TABLE)->where(self::FLOAT_COL, 456)->first()->{self::FLOAT_COL});
             $this->assertSame([], $cache->getValue($connection));
         } finally {

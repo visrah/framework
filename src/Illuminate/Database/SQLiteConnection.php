@@ -32,12 +32,12 @@ class SQLiteConnection extends Connection
         if (version_compare(PHP_VERSION, '8.4.0', '>=')) {
             $mode = $this->getConfig('transaction_mode') ?? 'DEFERRED';
 
-            $this->getPdo()->exec("BEGIN {$mode} TRANSACTION");
+            $this->getPdoWithoutSharing()->exec("BEGIN {$mode} TRANSACTION");
 
             return;
         }
 
-        $this->getPdo()->beginTransaction();
+        $this->getPdoWithoutSharing()->beginTransaction();
     }
 
     /**

@@ -93,9 +93,12 @@ abstract class Grammar
                     $wrapped = implode('.', $parts);
                 }
 
-                if (count(self::$wrappedTableCache) < 256) {
-                    self::$wrappedTableCache[$cacheKey] = $wrapped;
+                // Reset a full cache so dynamic identifiers cannot freeze out the hot ones.
+                if (count(self::$wrappedTableCache) >= 256) {
+                    self::$wrappedTableCache = [];
                 }
+
+                self::$wrappedTableCache[$cacheKey] = $wrapped;
 
                 return $wrapped;
             }
@@ -163,9 +166,12 @@ abstract class Grammar
                     $wrapped = implode('.', $parts);
                 }
 
-                if (count(self::$wrappedColumnCache) < 512) {
-                    self::$wrappedColumnCache[$cacheKey] = $wrapped;
+                // Reset a full cache so dynamic identifiers cannot freeze out the hot ones.
+                if (count(self::$wrappedColumnCache) >= 512) {
+                    self::$wrappedColumnCache = [];
                 }
+
+                self::$wrappedColumnCache[$cacheKey] = $wrapped;
 
                 return $wrapped;
             }

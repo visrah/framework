@@ -49,7 +49,7 @@ class MySqlConnection extends Connection
                 return true;
             }
 
-            $statement = $this->getPdo()->prepare($query);
+            $statement = $this->getPdoWithoutSharing()->prepare($query);
 
             $this->bindValues($statement, $this->prepareBindings($bindings));
 
@@ -57,7 +57,7 @@ class MySqlConnection extends Connection
 
             $result = $statement->execute();
 
-            $this->lastInsertId = $this->getPdo()->lastInsertId($sequence);
+            $this->lastInsertId = $this->getPdoWithoutSharing()->lastInsertId($sequence);
 
             return $result;
         });
@@ -99,7 +99,7 @@ class MySqlConnection extends Connection
                 return true;
             }
 
-            $this->getPdo()->exec($query);
+            $this->getPdoWithoutSharing()->exec($query);
 
             if ($this->readPdo instanceof Closure) {
                 $this->readPdo = call_user_func($this->readPdo);
@@ -167,7 +167,7 @@ class MySqlConnection extends Connection
      */
     public function isMaria()
     {
-        return str_contains($this->getPdo()->getAttribute(PDO::ATTR_SERVER_VERSION), 'MariaDB');
+        return str_contains($this->getPdoWithoutSharing()->getAttribute(PDO::ATTR_SERVER_VERSION), 'MariaDB');
     }
 
     /**
@@ -177,7 +177,7 @@ class MySqlConnection extends Connection
      */
     public function isVitess()
     {
-        return Str::contains($this->getPdo()->getAttribute(PDO::ATTR_SERVER_VERSION), ['Vitess', 'PlanetScale'], ignoreCase: true);
+        return Str::contains($this->getPdoWithoutSharing()->getAttribute(PDO::ATTR_SERVER_VERSION), ['Vitess', 'PlanetScale'], ignoreCase: true);
     }
 
     /**

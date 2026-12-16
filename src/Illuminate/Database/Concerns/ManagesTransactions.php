@@ -53,7 +53,7 @@ trait ManagesTransactions
             try {
                 if ($this->transactions === 1) {
                     $this->fireConnectionEvent('committing');
-                    $this->getPdo()->commit();
+                    $this->getPdoWithoutSharing()->commit();
                 }
 
                 $this->transactions = max(0, $this->transactions - 1);
@@ -176,7 +176,7 @@ trait ManagesTransactions
      */
     protected function createSavepoint()
     {
-        $this->getPdo()->exec(
+        $this->getPdoWithoutSharing()->exec(
             $this->queryGrammar->compileSavepoint('trans'.($this->transactions + 1))
         );
     }
@@ -210,7 +210,7 @@ trait ManagesTransactions
     {
         if ($this->transactionLevel() === 1) {
             $this->fireConnectionEvent('committing');
-            $this->getPdo()->commit();
+            $this->getPdoWithoutSharing()->commit();
         }
 
         [$levelBeingCommitted, $this->transactions] = [
@@ -243,7 +243,7 @@ trait ManagesTransactions
         );
 
         if ($this->causedByConcurrencyError($e) && $currentAttempt < $maxAttempts) {
-            $pdo = $this->getPdo();
+            $pdo = $this->getPdoWithoutSharing();
 
             if ($pdo->inTransaction()) {
                 $pdo->rollBack();
@@ -309,13 +309,13 @@ trait ManagesTransactions
     protected function performRollBack($toLevel)
     {
         if ($toLevel === 0) {
-            $pdo = $this->getPdo();
+            $pdo = $this->getPdoWithoutSharing();
 
             if ($pdo->inTransaction()) {
                 $pdo->rollBack();
             }
         } elseif ($this->queryGrammar->supportsSavepoints()) {
-            $this->getPdo()->exec(
+            $this->getPdoWithoutSharing()->exec(
                 $this->queryGrammar->compileSavepointRollBack('trans'.($toLevel + 1))
             );
         }

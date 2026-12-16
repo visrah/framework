@@ -72,6 +72,13 @@ class DatabaseManager implements ConnectionResolverInterface
     protected $reconnector;
 
     /**
+     * The resolved configuration repository, refreshed whenever the container rebinds it.
+     *
+     * @var \ArrayAccess|null
+     */
+    private $resolvedConfig = null;
+
+    /**
      * Create a new database manager instance.
      *
      * @param  \Illuminate\Contracts\Foundation\Application  $app
@@ -80,6 +87,8 @@ class DatabaseManager implements ConnectionResolverInterface
     {
         $this->app = $app;
         $this->factory = $factory;
+
+        $this->watchConfigBinding($app);
 
         $this->reconnector = function ($connection): void {
             $connection->setPdo(
@@ -389,7 +398,40 @@ class DatabaseManager implements ConnectionResolverInterface
      */
     public function getDefaultConnection()
     {
-        return $this->app['config']['database.default'];
+        // Resolving "config" through the container on every DB::table() call is a
+        // measurable cost. The repository itself is still read on every call, so
+        // runtime changes to database.default are always honored.
+        if ($this->resolvedConfig === null) {
+            return $this->app['config']['database.default'];
+        }
+
+        return $this->resolvedConfig['database.default'];
+    }
+
+    /**
+     * Cache the configuration repository and track rebinding of it on the container.
+     *
+     * @param  mixed  $app
+     */
+    private function watchConfigBinding($app): void
+    {
+        $this->resolvedConfig = null;
+
+        if (! $app instanceof \Illuminate\Container\Container) {
+            return;
+        }
+
+        $manager = \WeakReference::create($this);
+
+        $config = $app->rebinding('config', static function ($app, $config) use ($manager): void {
+            $manager = $manager->get();
+
+            if ($manager !== null && $manager->app === $app) {
+                $manager->resolvedConfig = $config instanceof \ArrayAccess ? $config : null;
+            }
+        });
+
+        $this->resolvedConfig = $config instanceof \ArrayAccess ? $config : null;
     }
 
     /**
@@ -477,6 +519,8 @@ class DatabaseManager implements ConnectionResolverInterface
     public function setApplication($app)
     {
         $this->app = $app;
+
+        $this->watchConfigBinding($app);
 
         return $this;
     }

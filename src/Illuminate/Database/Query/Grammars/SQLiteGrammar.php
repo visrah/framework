@@ -316,17 +316,33 @@ class SQLiteGrammar extends Grammar
     {
         $jsonGroups = $this->groupJsonColumnsForUpdate($values);
 
-        return (new Collection($values))
-            ->reject(fn ($value, $key) => $this->isJsonSelector($key))
-            ->merge($jsonGroups)
-            ->map(function ($value, $key) use ($jsonGroups): string {
-                $column = last(explode('.', $key));
+        $columns = [];
 
-                $value = isset($jsonGroups[$key]) ? $this->compileJsonPatch($column, $value) : $this->parameter($value);
+        foreach (array_merge($this->withoutJsonSelectors($values), $jsonGroups) as $key => $value) {
+            $column = last(explode('.', $key));
 
-                return $this->wrap($column).' = '.$value;
-            })
-            ->implode(', ');
+            $value = isset($jsonGroups[$key]) ? $this->compileJsonPatch($column, $value) : $this->parameter($value);
+
+            $columns[] = $this->wrap($column).' = '.$value;
+        }
+
+        return implode(', ', $columns);
+    }
+
+    /**
+     * Remove the JSON selector columns from the given update values.
+     *
+     * @return array
+     */
+    private function withoutJsonSelectors(array $values)
+    {
+        foreach ($values as $key => $value) {
+            if ($this->isJsonSelector($key)) {
+                unset($values[$key]);
+            }
+        }
+
+        return $values;
     }
 
     /**
@@ -409,15 +425,15 @@ class SQLiteGrammar extends Grammar
     {
         $groups = $this->groupJsonColumnsForUpdate($values);
 
-        $values = (new Collection($values))
-            ->reject(fn ($value, $key) => $this->isJsonSelector($key))
-            ->merge($groups)
-            ->map(fn ($value) => is_array($value) ? json_encode($value) : $value)
-            ->all();
+        $resolved = [];
+
+        foreach (array_merge($this->withoutJsonSelectors($values), $groups) as $value) {
+            $resolved[] = value(is_array($value) ? json_encode($value) : $value);
+        }
 
         $cleanBindings = Arr::except($bindings, 'select');
 
-        $values = Arr::flatten(array_map(fn ($value) => value($value), $values));
+        $values = Arr::flatten($resolved);
 
         return array_values(
             array_merge($values, Arr::flatten($cleanBindings))
