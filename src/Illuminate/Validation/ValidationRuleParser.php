@@ -288,9 +288,7 @@ class ValidationRuleParser
         string $prefix,
         array &$keys,
     ): bool {
-        $count = count($segments);
-
-        if ($index === $count) {
+        if ($index === count($segments)) {
             $keys[] = $prefix;
 
             return true;
@@ -313,7 +311,7 @@ class ValidationRuleParser
 
         if ($segment === '*') {
             if ($index === $lastWildcardIndex) {
-                $tail = $index + 1 < $count
+                $tail = isset($segments[$index + 1])
                     ? '.'.implode('.', array_slice($segments, $index + 1))
                     : '';
 
