@@ -111,7 +111,7 @@ FASTLARA_OCTANE_DIRECT=1
 | Setting | Description |
 | --- | --- |
 | `FASTLARA_HYDRATION=scalar` | Also loads eligible `belongsTo` relationships and pagination counts with one rewritten SQL query. Results remain full Eloquent models. |
-| `FASTLARA_PREPARED_READS=1` | Reuses up to 16 native prepared statements per eligible MySQL connection, with fresh execution and bindings on every read. |
+| `FASTLARA_PREPARED_READS=1` | Reuses up to 16 native prepared statements per eligible MySQL or SQLite connection, with fresh execution and bindings on every read. |
 | `FASTLARA_OCTANE_DIRECT=1` | Runs FrankenPHP directly without the resident Artisan supervisor when supported. |
 
 `FASTLARA_HYDRATION` has three values:
@@ -137,9 +137,12 @@ Database fast paths can also be set per connection in `config/database.php`. A c
 | `prepared_reads` | MySQL, SQLite | Same as `FASTLARA_PREPARED_READS`. MySQL also needs `PDO::ATTR_EMULATE_PREPARES => false` in `options`. |
 | `join_statements` | MySQL, SQLite | Same as `FASTLARA_JOIN_STATEMENTS`. |
 | `prepared_reads_limit` | MySQL, SQLite | Cached statements per connection, default `16`. Each one holds a server-side statement, counted against MySQL's `max_prepared_stmt_count`. If that limit is hit, the cache is cleared and the statement is prepared again once. |
-| `single_round_trip_reads` | PostgreSQL, MySQL | Sends eligible `select` queries outside transactions in one round trip instead of prepare, execute and close. PostgreSQL also reads `FASTLARA_PG_SINGLE_READS`. On MySQL it only applies when `options` disable emulated prepares and `charset` is set; the charset is then added to the DSN so the client escapes values with the connection charset. |
+| `prepared_reads_ttl` | MySQL, SQLite | Maximum age of the cache in seconds, default `300`. When it is reached, the next read clears the cache and prepares its statement again. `0` turns the limit off. |
+| `single_round_trip_reads` | PostgreSQL | Sends eligible `select` queries outside transactions in one round trip instead of prepare, execute and close. Also reads `FASTLARA_PG_SINGLE_READS`. |
 
-The cache of prepared reads is kept across inserts, updates, deletes and transactions. It is cleared by `unprepared()`, by `statement()` and `affectingStatement()` calls that are not plain DML (for example DDL or `SET`), by reconnects, and when attributes of a PDO handed out by `getPdo()` are changed. To skip the extra `use` query after a MySQL connection is opened, set the existing `use_db_after_connecting` key to `false`; the database is already selected through the DSN.
+The cache of prepared reads is kept across inserts, updates, deletes and transactions run by the framework. It is cleared by every other statement on the connection, whichever method sends it: DDL, `USE`, `SET`, `CALL`, `PRAGMA`, `SHOW`, several statements in one string, and anything passed to `unprepared()`. It is also cleared on every call to `getPdo()`, `getReadPdo()` or `getRawPdo()` from application code, by `setPdo()`, `setReadPdo()` and reconnects, after each migration that runs in the same process (for every connection opened in that process), and when attributes of a PDO handed out by `getPdo()` are changed.
+
+A cached statement keeps the column names it had when it was prepared. A schema change made by another process, such as `php artisan migrate` during a deployment, is not visible to a running worker until its cache is cleared, so rows can be returned under the old column names for up to `prepared_reads_ttl` seconds. Restart long-running workers (Octane, queue workers) after migrating, or call `DB::connection()->flushPreparedReads()`. If application code keeps the PDO returned by `getPdo()` and later runs DDL or `USE` through it, call `flushPreparedReads()` afterwards. To skip the extra `use` query after a MySQL connection is opened, set the existing `use_db_after_connecting` key to `false`; the database is already selected through the DSN.
 
 Rebuild cached configuration and restart long-running workers after changing settings.
 

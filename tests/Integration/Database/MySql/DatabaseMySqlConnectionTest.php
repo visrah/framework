@@ -39,7 +39,7 @@ class DatabaseMySqlConnectionTest extends MySqlTestCase
         Schema::drop(self::TABLE);
     }
 
-    public function testManagedPreparedReadsRebindValuesAndInvalidateOnAttributeChanges()
+    public function testManagedPreparedReadsRebindValuesAndInvalidateOnRawAccess()
     {
         DB::table(self::TABLE)->insert([
             [self::FLOAT_COL => 123],
@@ -87,20 +87,28 @@ class DatabaseMySqlConnectionTest extends MySqlTestCase
 
             $connection->disableQueryLog();
 
-            // Plain selects and DML keep the cache; unprepared statements clear it.
+            // Plain selects and DML keep the cache; SHOW, USE, DDL and other non-select statements
+            // sent through select() clear it, as do unprepared statements.
             $connection->select('select 1');
             $this->assertCount(16, $cache->getValue($connection));
             $connection->table(self::TABLE)->where(self::FLOAT_COL, 999)->update([self::FLOAT_COL => 999]);
             $this->assertCount(16, $cache->getValue($connection));
+            $connection->select('show tables');
+            $this->assertSame([], $cache->getValue($connection));
+
+            $connection->table(self::TABLE)->where(self::FLOAT_COL, 123)->first();
             $connection->unprepared('select 1');
             $this->assertSame([], $cache->getValue($connection));
 
             $connection->table(self::TABLE)->where(self::FLOAT_COL, 123)->first();
             $this->assertCount(1, $cache->getValue($connection));
 
-            // Transactions and public PDO access keep the cache enabled.
+            // Transactions keep the cache; getPdo() by user code clears it on each call (the
+            // PDO may be used for DDL or USE) without disabling it.
             $connection->transaction(fn () => $connection->table(self::TABLE)->where(self::FLOAT_COL, 999)->delete());
+            $this->assertCount(1, $cache->getValue($connection));
             $pdo = $connection->getPdo();
+            $this->assertSame([], $cache->getValue($connection));
             $this->assertEquals(456, $connection->table(self::TABLE)->where(self::FLOAT_COL, 456)->first()->{self::FLOAT_COL});
             $this->assertCount(1, $cache->getValue($connection));
 

@@ -8,7 +8,9 @@ use Illuminate\Console\View\Components\Info;
 use Illuminate\Console\View\Components\Task;
 use Illuminate\Console\View\Components\TwoColumnDetail;
 use Illuminate\Contracts\Events\Dispatcher;
+use Illuminate\Database\Connection;
 use Illuminate\Database\ConnectionResolverInterface as Resolver;
+use Illuminate\Database\DatabaseManager;
 use Illuminate\Database\Events\MigrationEnded;
 use Illuminate\Database\Events\MigrationFailed;
 use Illuminate\Database\Events\MigrationsEnded;
@@ -537,6 +539,29 @@ class Migrator
             $migration->{$method}();
         } finally {
             $this->resolver->setDefaultConnection($previousConnection);
+
+            $this->flushPreparedReads();
+        }
+    }
+
+    /**
+     * Clear the prepared read caches of every resolved connection after a migration changed the schema.
+     *
+     * Other connections may point at the same database, so their cached statements could
+     * otherwise keep returning rows under the column names they were prepared with.
+     *
+     * @return void
+     */
+    protected function flushPreparedReads()
+    {
+        if (! $this->resolver instanceof DatabaseManager) {
+            return;
+        }
+
+        foreach ($this->resolver->getConnections() as $connection) {
+            if ($connection instanceof Connection) {
+                $connection->flushPreparedReads();
+            }
         }
     }
 

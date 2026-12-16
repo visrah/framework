@@ -10,10 +10,14 @@ use Illuminate\Database\Connectors\ConnectionFactory;
 use Illuminate\Database\Connectors\MySqlConnector;
 use Illuminate\Database\DatabaseManager;
 use Illuminate\Database\Grammar;
+use Illuminate\Database\Migrations\DatabaseMigrationRepository;
+use Illuminate\Database\Migrations\Migrator;
 use Illuminate\Database\MySqlConnection;
 use Illuminate\Events\Dispatcher;
+use Illuminate\Filesystem\Filesystem;
 use PDO;
 use PHPUnit\Framework\TestCase;
+use ReflectionMethod;
 use ReflectionProperty;
 
 class DatabaseManagedPreparedReadsTest extends TestCase
@@ -175,11 +179,10 @@ class DatabaseManagedPreparedReadsTest extends TestCase
         $this->assertSame('fourth', $manager->getDefaultConnection());
     }
 
-    public function testMySqlSingleRoundTripReadsRequireCharsetAndAddItToTheDsn()
+    public function testMySqlIgnoresSingleRoundTripReadsAndKeepsTheDsn()
     {
-        $this->assertFalse($this->singleRoundTripReads(new MySqlConnection(fn () => null, 'app', '', [])));
-        $this->assertFalse($this->singleRoundTripReads(new MySqlConnection(fn () => null, 'app', '', ['single_round_trip_reads' => true])));
-        $this->assertTrue($this->singleRoundTripReads(new MySqlConnection(fn () => null, 'app', '', [
+        // pdo_mysql cannot emulate a single statement, so the option is PostgreSQL only.
+        $this->assertFalse($this->singleRoundTripReads(new MySqlConnection(fn () => null, 'app', '', [
             'single_round_trip_reads' => true, 'charset' => 'utf8mb4',
         ])));
 
@@ -195,14 +198,150 @@ class DatabaseManagedPreparedReadsTest extends TestCase
             }
         };
 
-        $base = ['host' => 'db', 'database' => 'app', 'charset' => 'utf8mb4'];
-        $connector->connect($base);
-        $connector->connect($base + ['single_round_trip_reads' => true]);
+        $connector->connect(['host' => 'db', 'database' => 'app', 'charset' => 'utf8mb4', 'single_round_trip_reads' => true]);
 
-        $this->assertSame([
-            'mysql:host=db;dbname=app',
-            'mysql:host=db;dbname=app;charset=utf8mb4',
-        ], $connector->dsns);
+        $this->assertSame(['mysql:host=db;dbname=app'], $connector->dsns);
+    }
+
+    public function testSchemaChangesThroughRawPdoOrRawSelectsAreNotServedFromStaleStatements()
+    {
+        [$connection, $other, $file] = $this->connectionsToTheSameFile();
+        $cache = new ReflectionProperty(Connection::class, 'preparedReadStatements');
+
+        try {
+            $read = fn () => (array) $connection->table('users')->where('id', 1)->first();
+
+            $this->assertSame(['id' => 1, 'name' => 'a', 'age' => 3], $read());
+
+            // Public PDO access clears the cache on every call, framework writes do not.
+            $connection->table('users')->where('id', 1)->update(['age' => 3]);
+            $connection->table('users')->insertGetId(['id' => 2, 'name' => 'b', 'age' => 4]);
+            $this->assertCount(1, $cache->getValue($connection));
+
+            $connection->getPdo()->exec('alter table users rename column name to title');
+            $this->assertSame([], $cache->getValue($connection));
+            $this->assertSame(['id' => 1, 'title' => 'a', 'age' => 3], $read());
+
+            $connection->getReadPdo()->exec('alter table users rename column title to label');
+            $this->assertSame(['id' => 1, 'label' => 'a', 'age' => 3], $read());
+            $this->assertTrue($connection->wantsPreparedReads());
+
+            // DDL, PRAGMA and other non-select statements sent through select() or cursor() clear the cache.
+            $connection->select('alter table users rename column label to nick');
+            $this->assertSame(['id' => 1, 'nick' => 'a', 'age' => 3], $read());
+
+            foreach ($connection->cursor('alter table users rename column nick to handle') as $row) {
+                //
+            }
+            $this->assertSame(['id' => 1, 'handle' => 'a', 'age' => 3], $read());
+
+            $connection->select('pragma table_info(users)');
+            $this->assertSame([], $cache->getValue($connection));
+
+            // Plain selects, including those led by a WITH clause, keep it.
+            $read();
+            $connection->select('select 1');
+            $connection->select('with numbers as (select 1 as n) select n from numbers');
+            $this->assertCount(1, $cache->getValue($connection));
+        } finally {
+            $connection->disconnect();
+            $other->disconnect();
+            @unlink($file);
+        }
+    }
+
+    public function testSchemaChangesFromAnotherConnectionAreBoundedByTheCacheAge()
+    {
+        [$connection, $other, $file] = $this->connectionsToTheSameFile();
+        $cachedAt = new ReflectionProperty(Connection::class, 'preparedReadsCachedAt');
+
+        try {
+            $read = fn () => (array) $connection->table('users')->where('id', 1)->first();
+            $this->assertSame(['id' => 1, 'name' => 'a', 'age' => 3], $read());
+
+            // Same number of columns, different names: a migration run by another process.
+            $other->statement('alter table users drop column age');
+            $other->statement('alter table users add column score integer default 7');
+
+            // Once the cache is older than prepared_reads_ttl (300 seconds by default) it is renewed.
+            $cachedAt->setValue($connection, time() - 300);
+            $this->assertSame(['id' => 1, 'name' => 'a', 'score' => 7], $read());
+
+            $other->statement('alter table users rename column score to points');
+            $connection->flushPreparedReads();
+            $this->assertSame(['id' => 1, 'name' => 'a', 'points' => 7], $read());
+        } finally {
+            $connection->disconnect();
+            $other->disconnect();
+            @unlink($file);
+        }
+    }
+
+    public function testPreparedReadTtlIsConfigurable()
+    {
+        $factory = new ConnectionFactory(new Container);
+        $ttl = new ReflectionProperty(Connection::class, 'preparedReadTtl');
+
+        $this->assertSame(300, $ttl->getValue($factory->make(['driver' => 'sqlite', 'database' => ':memory:', 'prepared_reads' => true])));
+        $this->assertSame(0, $ttl->getValue($factory->make([
+            'driver' => 'sqlite', 'database' => ':memory:', 'prepared_reads' => true, 'prepared_reads_ttl' => 0,
+        ])));
+        $this->assertSame(60, $ttl->getValue($factory->make([
+            'driver' => 'sqlite', 'database' => ':memory:', 'prepared_reads' => true, 'prepared_reads_ttl' => '60',
+        ])));
+    }
+
+    public function testMigrationsClearThePreparedReadsOfEveryResolvedConnection()
+    {
+        $file = tempnam(sys_get_temp_dir(), 'fastlara');
+        $capsule = new Capsule;
+        $capsule->addConnection(['driver' => 'sqlite', 'database' => $file, 'prefix' => '', 'prepared_reads' => true]);
+        $capsule->addConnection(['driver' => 'sqlite', 'database' => $file, 'prefix' => '', 'prepared_reads' => true], 'other');
+        $connection = $capsule->getConnection();
+        $other = $capsule->getConnection('other');
+        $cache = new ReflectionProperty(Connection::class, 'preparedReadStatements');
+
+        try {
+            $connection->statement('create table users (id integer primary key, name text)');
+            $connection->table('users')->where('id', 1)->first();
+            $other->table('users')->where('id', 1)->first();
+
+            $manager = $capsule->getDatabaseManager();
+            $migrator = new Migrator(new DatabaseMigrationRepository($manager, 'migrations'), $manager, new Filesystem);
+            $migration = new class
+            {
+                public function up()
+                {
+                    //
+                }
+            };
+
+            (new ReflectionMethod($migrator, 'runMethod'))->invoke($migrator, $connection, $migration, 'up');
+
+            $this->assertSame([], $cache->getValue($connection));
+            $this->assertSame([], $cache->getValue($other));
+        } finally {
+            $connection->disconnect();
+            $other->disconnect();
+            @unlink($file);
+        }
+    }
+
+    /**
+     * @return array{Connection, Connection, string}
+     */
+    private function connectionsToTheSameFile(): array
+    {
+        $file = tempnam(sys_get_temp_dir(), 'fastlara');
+        $factory = new ConnectionFactory(new Container);
+        $config = ['driver' => 'sqlite', 'database' => $file, 'prefix' => '', 'prepared_reads' => true];
+        $connection = $factory->make($config);
+        $other = $factory->make($config);
+
+        $connection->statement('create table users (id integer primary key, name text, age integer)');
+        $connection->table('users')->insert(['id' => 1, 'name' => 'a', 'age' => 3]);
+
+        return [$connection, $other, $file];
     }
 
     private function singleRoundTripReads(Connection $connection): bool

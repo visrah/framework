@@ -4,10 +4,7 @@ namespace Illuminate\Database\Connectors;
 
 use PDO;
 
-use function in_array;
-use function is_string;
 use function sprintf;
-use function stripos;
 
 class MySqlConnector extends Connector implements ConnectorInterface
 {
@@ -19,14 +16,6 @@ class MySqlConnector extends Connector implements ConnectorInterface
     public function connect(array $config)
     {
         $dsn = $this->getDsn($config);
-
-        // Single round trip reads emulate prepares on the client, which must escape using the
-        // connection charset. Declaring it in the DSN makes the client aware of it up front.
-        if (in_array($config['single_round_trip_reads'] ?? false, [true, 1, '1'], true) &&
-            is_string($config['charset'] ?? null) && $config['charset'] !== '' &&
-            stripos($dsn, 'charset=') === false) {
-            $dsn .= ';charset='.$config['charset'];
-        }
 
         $options = $this->getOptions($config);
 

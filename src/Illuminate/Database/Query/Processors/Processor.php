@@ -3,6 +3,7 @@
 namespace Illuminate\Database\Query\Processors;
 
 use Illuminate\Database\Query\Builder;
+use Illuminate\Database\SQLiteConnection;
 
 class Processor
 {
@@ -29,7 +30,12 @@ class Processor
     {
         $query->getConnection()->insert($sql, $values);
 
-        $id = $query->getConnection()->getPdo()->lastInsertId($sequence);
+        // Reading the ID through the public getPdo() would clear the prepared read cache.
+        $connection = $query->getConnection();
+
+        $id = $connection::class === SQLiteConnection::class
+            ? $connection->lastInsertIdWithoutSharing($sequence)
+            : $connection->getPdo()->lastInsertId($sequence);
 
         return is_numeric($id) ? (int) $id : $id;
     }

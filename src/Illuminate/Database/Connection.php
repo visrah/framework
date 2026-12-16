@@ -94,6 +94,19 @@ class Connection implements ConnectionInterface
 
     private int $preparedReadLimit = self::MAX_PREPARED_READ_STATEMENTS;
 
+    /**
+     * Maximum age in seconds of the cached prepared reads, 0 for no limit.
+     *
+     * Cached statements keep the column names of their first execution, so a schema
+     * change made by another process is only picked up once the cache is renewed.
+     */
+    private int $preparedReadTtl = 300;
+
+    /**
+     * When the oldest statement in the prepared read cache was prepared.
+     */
+    private int $preparedReadsCachedAt = 0;
+
     private bool $reusePreparedReads = false;
 
     private bool $reusePreparedJoins = false;
@@ -311,10 +324,6 @@ class Connection implements ConnectionInterface
         // environment fallbacks so the options keep working with config:cache.
         if ($this::class === PostgresConnection::class) {
             $this->singleRoundTripReads = self::fastPathEnabled($config, 'single_round_trip_reads', 'FASTLARA_PG_SINGLE_READS');
-        } elseif ($this::class === MySqlConnection::class) {
-            // Emulated reads escape on the client, so they require the charset to be part of the DSN.
-            $this->singleRoundTripReads = in_array($config['single_round_trip_reads'] ?? false, [true, 1, '1'], true) &&
-                is_string($config['charset'] ?? null) && $config['charset'] !== '';
         }
 
         if ($this::class === MySqlConnection::class || $this::class === SQLiteConnection::class) {
@@ -324,6 +333,10 @@ class Connection implements ConnectionInterface
 
             if (isset($config['prepared_reads_limit']) && is_numeric($config['prepared_reads_limit'])) {
                 $this->preparedReadLimit = max(1, (int) $config['prepared_reads_limit']);
+            }
+
+            if (isset($config['prepared_reads_ttl']) && is_numeric($config['prepared_reads_ttl'])) {
+                $this->preparedReadTtl = max(0, (int) $config['prepared_reads_ttl']);
             }
 
             if ($this->reusePreparedJoins && $pdo instanceof Closure) {
@@ -645,9 +658,22 @@ class Connection implements ConnectionInterface
     }
 
     /**
+     * Forget the cached prepared reads.
+     *
+     * Call this after changing the schema or session state (for example `USE`) outside of the
+     * connection, such as from another process, so the next reads prepare fresh statements.
+     */
+    public function flushPreparedReads(): void
+    {
+        $this->preparedReadStatements = [];
+    }
+
+    /**
      * Forget cached prepared reads before a statement that may change the schema or session state.
      *
-     * Plain DML cannot invalidate a prepared SELECT, so it keeps the cache.
+     * Single SELECT, INSERT, UPDATE and DELETE statements (optionally led by a WITH clause)
+     * cannot invalidate a prepared SELECT, so they keep the cache. Anything else, such as
+     * DDL, USE, SET, CALL, PRAGMA or several statements in one string, clears it.
      */
     private function flushPreparedReadsBefore(string $query): void
     {
@@ -656,9 +682,11 @@ class Connection implements ConnectionInterface
         }
 
         $query = ltrim($query);
+        $keyword = strtolower(substr($query, 0, strspn($query, 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ')));
 
-        if (strncasecmp($query, 'insert ', 7) === 0 || strncasecmp($query, 'update ', 7) === 0 ||
-            strncasecmp($query, 'delete ', 7) === 0) {
+        if (($keyword === 'select' || $keyword === 'insert' || $keyword === 'update' || $keyword === 'delete' ||
+                $keyword === 'with') &&
+            ! str_contains(rtrim($query, " \t\n\r\0\x0B;"), ';')) {
             return;
         }
 
@@ -704,6 +732,18 @@ class Connection implements ConnectionInterface
                     }
 
                     $cached = $this->preparedPdoVerified === $pdo;
+
+                    // Bound how long statements prepared before a schema change made elsewhere
+                    // (e.g. a migration run by another process) can serve stale column names.
+                    if ($cached && $this->preparedReadTtl > 0) {
+                        $now = time();
+
+                        if ($this->preparedReadStatements === [] ||
+                            $now - $this->preparedReadsCachedAt >= $this->preparedReadTtl) {
+                            $this->preparedReadStatements = [];
+                            $this->preparedReadsCachedAt = $now;
+                        }
+                    }
                 } else {
                     $cached = false;
                 }
@@ -910,14 +950,6 @@ class Connection implements ConnectionInterface
                 $this->events->canReuseUnobservedStatement()))) {
             $option = PHP_VERSION_ID >= 80400 ? \Pdo\Pgsql::ATTR_DISABLE_PREPARES : PDO::PGSQL_ATTR_DISABLE_PREPARES;
             $statement = $this->prepared($pdo->prepare($query, [$option => true]));
-        } elseif ($this->singleRoundTripReads && $this->transactions === 0 &&
-            ($pdo::class === \Pdo\Mysql::class || ($pdo::class === PDO::class && $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql')) &&
-            strncasecmp($query, 'select ', 7) === 0 && ! $pdo->inTransaction() &&
-            ($this->events === null || ($this->events::class === \Illuminate\Events\Dispatcher::class &&
-                $this->events->canReuseUnobservedStatement()))) {
-            // Emulate this statement only: one COM_QUERY round trip instead of
-            // prepare, execute and close. The connection's PDO settings are untouched.
-            $statement = $this->prepared($pdo->prepare($query, [PDO::ATTR_EMULATE_PREPARES => true]));
         } else {
             $statement = $this->prepared($pdo->prepare($query));
         }
@@ -1055,6 +1087,19 @@ class Connection implements ConnectionInterface
     }
 
     /**
+     * Get the ID of the last inserted row without clearing the prepared read cache.
+     *
+     * @internal
+     *
+     * @param  string|null  $sequence
+     * @return string|false
+     */
+    public function lastInsertIdWithoutSharing($sequence = null)
+    {
+        return $this->getPdoWithoutSharing()->lastInsertId($sequence);
+    }
+
+    /**
      * Keep managed read caching enabled for writes on stock connections.
      *
      * @return \PDO
@@ -1109,8 +1154,6 @@ class Connection implements ConnectionInterface
      */
     public function statement($query, $bindings = [])
     {
-        $this->flushPreparedReadsBefore($query);
-
         return $this->run($query, $bindings, function ($query, $bindings) {
             if ($this->pretending()) {
                 return true;
@@ -1135,8 +1178,6 @@ class Connection implements ConnectionInterface
      */
     public function affectingStatement($query, $bindings = [])
     {
-        $this->flushPreparedReadsBefore($query);
-
         return $this->run($query, $bindings, function ($query, $bindings) {
             if ($this->pretending()) {
                 return 0;
@@ -1326,6 +1367,12 @@ class Connection implements ConnectionInterface
     {
         foreach ($this->beforeExecutingCallbacks as $beforeExecutingCallback) {
             $beforeExecutingCallback($query, $bindings, $this);
+        }
+
+        // Managed reads are single framework-built selects; every other statement may be
+        // DDL, USE, SET or CALL sent through select(), cursor(), statement() and the like.
+        if (! $this->readingManagedRows) {
+            $this->flushPreparedReadsBefore($query);
         }
 
         $this->reconnectIfMissingConnection();
@@ -1771,7 +1818,7 @@ class Connection implements ConnectionInterface
      */
     protected function escapeString($value)
     {
-        return $this->getReadPdo()->quote($value);
+        return $this->getPdoForSelect()->quote($value);
     }
 
     /**
@@ -1927,10 +1974,12 @@ class Connection implements ConnectionInterface
      */
     public function getPdo()
     {
-        // User code may change attributes on the returned PDO. Instead of disabling the
-        // prepared read cache, cached reads re-validate those attributes from now on.
+        // User code may run DDL or USE on the returned PDO, so each call clears the prepared
+        // read cache. It may also change attributes later, so cached reads re-validate them
+        // from now on. Framework code resolves the PDO through getPdoWithoutSharing().
         if (! $this->resolvingInternalPdo) {
             $this->preparedPdoShared = true;
+            $this->preparedReadStatements = [];
         }
 
         $this->latestPdoTypeRetrieved = 'write';
@@ -1955,6 +2004,7 @@ class Connection implements ConnectionInterface
     {
         if ($this->pdo instanceof PDO) {
             $this->preparedPdoShared = true;
+            $this->preparedReadStatements = [];
         }
 
         return $this->pdo;
@@ -1969,6 +2019,7 @@ class Connection implements ConnectionInterface
     {
         if (! $this->resolvingInternalPdo) {
             $this->preparedPdoShared = true;
+            $this->preparedReadStatements = [];
         }
 
         if ($this->transactions > 0) {

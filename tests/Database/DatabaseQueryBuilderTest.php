@@ -8670,8 +8670,12 @@ SQL;
             );
 
             // 3. Bounded LRU eviction (default limit 16): hot entry survives while LRU entry is evicted.
-            // Plain selects keep the cache; unprepared statements may change session state and clear it.
+            // Plain selects keep the cache; raw selects over DDL or PRAGMA and unprepared statements clear it.
             $connection->select('select 1');
+            $this->assertNotSame([], $cache->getValue($connection));
+            $connection->select('pragma table_info(items)');
+            $this->assertSame([], $cache->getValue($connection));
+            $connection->table('items')->where('id', 1)->first();
             $this->assertNotSame([], $cache->getValue($connection));
             $connection->unprepared('select 1');
             $this->assertSame([], $cache->getValue($connection));
@@ -8769,13 +8773,18 @@ SQL;
                 $readWriteConnection->disconnect();
             }
 
-            // 8. Direct getPdo() keeps caching, but attribute changes made through it are detected on the next read.
+            // 8. getPdo() by user code clears the cache on each call without disabling it, and
+            // attribute changes made through the returned PDO are detected on the next read.
             $connection->table('items')->where('id', 1)->first();
             $this->assertCount(1, $cache->getValue($connection));
             $pdo = $connection->getPdo();
+            $this->assertSame([], $cache->getValue($connection));
             $this->assertSame(1, $connection->table('items')->where('id', 1)->first()->id);
             $this->assertCount(1, $cache->getValue($connection));
             $this->assertTrue($connection->wantsPreparedReads());
+            $connection->getReadPdo();
+            $this->assertSame([], $cache->getValue($connection));
+            $connection->table('items')->where('id', 1)->first();
 
             $pdo->setAttribute(PDO::ATTR_CASE, PDO::CASE_UPPER);
             $this->assertSame(1, $connection->table('items')->where('id', 1)->first()->ID);
