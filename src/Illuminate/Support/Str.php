@@ -28,6 +28,7 @@ use function in_array;
 use function is_array;
 use function is_null;
 use function is_string;
+use function ord;
 use function strlen;
 
 class Str
@@ -1726,6 +1727,12 @@ class Str
     public static function trim($value, $charlist = null)
     {
         if ($charlist === null) {
+            // Printable ASCII at both ends can never be trimmed, whatever the encoding of the rest...
+            if (is_string($value) && $value !== '' && ($first = ord($value)) > 0x20 && $first < 0x7F &&
+                ($last = ord($value[-1])) > 0x20 && $last < 0x7F) {
+                return $value;
+            }
+
             $trimDefaultCharacters = " \n\r\t\v\0";
 
             $whitespace = '[\s'.self::INVISIBLE_CHARACTERS.$trimDefaultCharacters.']';
@@ -1747,6 +1754,10 @@ class Str
     public static function ltrim($value, $charlist = null)
     {
         if ($charlist === null) {
+            if (is_string($value) && $value !== '' && ($first = ord($value)) > 0x20 && $first < 0x7F) {
+                return $value;
+            }
+
             $ltrimDefaultCharacters = " \n\r\t\v\0";
 
             return preg_replace('~^[\s'.self::INVISIBLE_CHARACTERS.$ltrimDefaultCharacters.']+~u', '', $value) ?? ltrim($value);
@@ -1765,6 +1776,10 @@ class Str
     public static function rtrim($value, $charlist = null)
     {
         if ($charlist === null) {
+            if (is_string($value) && $value !== '' && ($last = ord($value[-1])) > 0x20 && $last < 0x7F) {
+                return $value;
+            }
+
             $rtrimDefaultCharacters = " \n\r\t\v\0";
 
             $whitespace = '[\s'.self::INVISIBLE_CHARACTERS.$rtrimDefaultCharacters.']';

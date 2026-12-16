@@ -13,6 +13,7 @@ use Symfony\Component\Routing\CompiledRoute;
 use function array_key_exists;
 use function array_slice;
 use function count;
+use function in_array;
 use function is_array;
 use function is_null;
 use function strlen;
@@ -64,7 +65,9 @@ class RouteCollection extends AbstractRouteCollection
     /**
      * Indexes of warmed routes, keyed by HTTP method.
      *
-     * @var array<string, array{regexes: list<string>, exact: array<string, int|list<int>>, paths: array<string, int|list<int>>, always: list<int>}|false>
+     * Cleared whenever the collection changes. False marks a method whose routes must always be scanned.
+     *
+     * @var array<string, array{leading: array<array-key, \Illuminate\Routing\Route>, routes: list<\Illuminate\Routing\Route>, exact: array<string, int|list<int>>, paths: array<string, int|list<int>>, always: list<int>}|false>
      */
     private array $routeIndexes = [];
 
@@ -180,6 +183,7 @@ class RouteCollection extends AbstractRouteCollection
     public function refreshNameLookups()
     {
         $this->nameList = [];
+        $this->routeIndexes = [];
 
         foreach ($this->allDomainRoutes + $this->allRoutes as $route) {
             if (($name = $route->getName()) && ! $this->inNameLookup($name)) {
@@ -198,6 +202,7 @@ class RouteCollection extends AbstractRouteCollection
     public function refreshActionLookups()
     {
         $this->actionList = [];
+        $this->routeIndexes = [];
 
         foreach ($this->allDomainRoutes + $this->allRoutes as $route) {
             if (($controller = $route->getAction()['controller'] ?? null) && ! $this->inActionLookup($controller)) {
@@ -217,191 +222,242 @@ class RouteCollection extends AbstractRouteCollection
     public function match(Request $request)
     {
         $method = $request->getMethod();
-        $routes = $this->get($method);
 
         // First, we will see if we can find a matching route for this current request
         // method. If we can, great, we can just return it so that it can be called
         // by the consumer. Otherwise we will check for routes with another verb.
-        $route = $this::class === self::class && $request::class === Request::class &&
-            ($this->routeIndexes[$method] ?? null) !== false &&
-            count($routes) >= 64 && $this->usesDefaultValidators()
-                ? $this->matchIndexedRoutes($routes, $request, $method)
-                : $this->matchAgainstRoutes($routes, $request);
+        $index = $this->canUseRouteIndex($request) ? $this->routeIndex($method) : null;
+
+        $route = $index !== null
+            ? $this->matchIndexedRoutes($index, $request)
+            : $this->matchAgainstRoutes($this->get($method), $request);
 
         return $this->handleMatchedRoute($request, $route);
     }
 
     /**
-     * Match the first few routes normally before consulting the path index.
+     * Determine if any routes match on another HTTP verb.
      *
-     * @param  \Illuminate\Routing\Route[]  $routes
+     * @param  \Illuminate\Http\Request  $request
+     * @return array
      */
-    private function matchIndexedRoutes(array $routes, Request $request, string $method): ?Route
+    protected function checkForAlternateVerbs($request)
     {
-        $leading = array_slice($routes, 0, 16, true);
+        if (! $request instanceof Request || ! $this->canUseRouteIndex($request)) {
+            return parent::checkForAlternateVerbs($request);
+        }
 
-        foreach ($leading as $route) {
-            if ($route::class !== Route::class) {
-                $this->routeIndexes[$method] = false;
+        $others = [];
 
-                return $this->matchAgainstRoutes($routes, $request);
+        foreach (array_diff(Router::$verbs, [$request->getMethod()]) as $method) {
+            $index = $this->routeIndex($method);
+
+            $route = $index === null
+                ? $this->matchAgainstRoutes($this->get($method), $request, false)
+                : ($this->matchAgainstRoutes($index['leading'], $request, false) ??
+                    $this->matchAgainstRoutes($this->indexedCandidates($index, $request) ?? $index['routes'], $request, false));
+
+            if (! is_null($route)) {
+                $others[] = $method;
             }
         }
 
-        $first = $this->matchAgainstRoutes($leading, $request);
+        return $others;
+    }
+
+    /**
+     * Determine if the path index may be used to select candidate routes.
+     */
+    private function canUseRouteIndex(Request $request): bool
+    {
+        return $this::class === self::class && $request::class === Request::class && $this->usesDefaultValidators();
+    }
+
+    /**
+     * Get the warmed route index for the given method, building it when possible.
+     *
+     * @return array{leading: array<array-key, \Illuminate\Routing\Route>, routes: list<\Illuminate\Routing\Route>, exact: array<string, int|list<int>>, paths: array<string, int|list<int>>, always: list<int>}|null
+     */
+    private function routeIndex(string $method): ?array
+    {
+        $index = $this->routeIndexes[$method] ?? null;
+
+        if ($index !== null) {
+            return $index ?: null;
+        }
+
+        $routes = $this->get($method);
+
+        // Small collections are matched faster by a plain scan.
+        $index = count($routes) < 64 ? false : $this->buildRouteIndex($routes);
+
+        if ($index !== null) {
+            $this->routeIndexes[$method] = $index;
+        }
+
+        return $index ?: null;
+    }
+
+    /**
+     * Match the first few routes normally before consulting the path index.
+     *
+     * @param  array{leading: array<array-key, \Illuminate\Routing\Route>, routes: list<\Illuminate\Routing\Route>, exact: array<string, int|list<int>>, paths: array<string, int|list<int>>, always: list<int>}  $index
+     */
+    private function matchIndexedRoutes(array $index, Request $request): ?Route
+    {
+        $first = $this->matchAgainstRoutes($index['leading'], $request);
 
         if ($first && ! $first->isFallback) {
             return $first;
         }
 
-        $remaining = array_slice($routes, 16, null, true);
-        $candidates = $this->indexedCandidates($remaining, $request, $method);
-        $route = $this->matchAgainstRoutes($candidates, $request);
+        $route = $this->matchAgainstRoutes($this->indexedCandidates($index, $request) ?? $index['routes'], $request);
 
         return $route && ! $route->isFallback ? $route : ($first ?? $route);
     }
 
     /**
-     * Select candidates using the actual compiled patterns, preserving registration order.
+     * Select the indexed routes that could match the request path, preserving registration order.
      *
-     * @param  \Illuminate\Routing\Route[]  $routes
-     * @return \Illuminate\Routing\Route[]
+     * Returns null when every indexed route must be considered.
+     *
+     * @param  array{leading: array<array-key, \Illuminate\Routing\Route>, routes: list<\Illuminate\Routing\Route>, exact: array<string, int|list<int>>, paths: array<string, int|list<int>>, always: list<int>}  $index
+     * @return list<\Illuminate\Routing\Route>|null
      */
-    private function indexedCandidates(array $routes, Request $request, string $method): array
+    private function indexedCandidates(array $index, Request $request): ?array
     {
-        if (! $this->usesDefaultValidators()) {
-            return $routes;
-        }
-
-        $regexes = [];
-        $indexedRoutes = [];
-
-        // Route::compiled is public and can be replaced or modified between requests.
-        // Do not eagerly compile routes or reuse an index when its patterns have changed.
-        foreach ($routes as $route) {
-            if ($route::class !== Route::class) {
-                $this->routeIndexes[$method] = false;
-
-                return $routes;
-            }
-
-            if (! $route->compiled instanceof CompiledRoute || $route->compiled::class !== CompiledRoute::class) {
-                return $routes;
-            }
-
-            try {
-                $regexes[] = $route->compiled->getRegex();
-            } catch (\Error) {
-                return $routes;
-            }
-
-            $indexedRoutes[] = $route;
-        }
-
+        // This must mirror the subject string used by the UriValidator.
         $path = rawurldecode(rtrim($request->getPathInfo(), '/') ?: '/');
 
         if (preg_match('//u', $path) !== 1) {
-            return $routes;
-        }
-
-        $index = $this->routeIndexes[$method] ?? null;
-
-        if ($index === null || $index['regexes'] !== $regexes) {
-            $index = $this->buildRouteIndex($indexedRoutes, $regexes);
-
-            $this->routeIndexes[$method] = $index ?? false;
-
-            if ($index === null) {
-                return $routes;
-            }
+            return null;
         }
 
         $matches = $index['always'];
-        array_push($matches, ...(array) ($index['exact'][$path] ?? []));
 
+        if (isset($index['exact'][$path])) {
+            array_push($matches, ...(array) $index['exact'][$path]);
+        }
+
+        $paths = $index['paths'];
         $prefix = $path;
 
         do {
-            array_push($matches, ...(array) ($index['paths'][$prefix] ?? []));
+            if (isset($paths[$prefix])) {
+                array_push($matches, ...(array) $paths[$prefix]);
+            }
+
             $separator = strrpos($prefix, '/');
             $prefix = $separator === false ? '' : substr($prefix, 0, $separator);
         } while ($prefix !== '');
 
         sort($matches, SORT_NUMERIC);
 
+        $routes = $index['routes'];
         $candidates = [];
 
         foreach ($matches as $position) {
-            $candidates[] = $indexedRoutes[$position];
+            $candidates[] = $routes[$position];
         }
 
         return $candidates;
     }
 
     /**
-     * Index literal paths and common segment-based Symfony route patterns.
+     * Index every route after the leading routes by the literal path prefix its compiled pattern requires.
      *
-     * Unrecognized regular expressions retain the original matching algorithm.
+     * A route is filed under a "/" delimited prefix that every path it can match must contain. Routes
+     * whose pattern does not have that shape are kept as candidates for every request. Returns null
+     * while routes remain uncompiled, and false when the index must not be used for the routes.
      *
-     * @param  list<\Illuminate\Routing\Route>  $routes
-     * @param  list<string>  $regexes
-     * @return array{regexes: list<string>, exact: array<string, int|list<int>>, paths: array<string, int|list<int>>, always: list<int>}|null
+     * @param  array<array-key, \Illuminate\Routing\Route>  $routes
+     * @return array{leading: array<array-key, \Illuminate\Routing\Route>, routes: list<\Illuminate\Routing\Route>, exact: array<string, int|list<int>>, paths: array<string, int|list<int>>, always: list<int>}|false|null
      */
-    private function buildRouteIndex(array $routes, array $regexes): ?array
+    private function buildRouteIndex(array $routes): array|false|null
     {
-        $index = ['regexes' => $regexes, 'exact' => [], 'paths' => [], 'always' => []];
-        $parameter = '/\(\?P<[A-Za-z_][A-Za-z0-9_]{0,31}>(?:\[\^/\]\+\+|\[0-9\]\+|\.\*)\)';
-        $segments = '~\A(?:/[A-Za-z0-9_]+|'.$parameter.')*(?:\(\?:'.$parameter.'\)\?)?\z~D';
+        foreach ($routes as $route) {
+            if ($route::class !== Route::class) {
+                return false;
+            }
+        }
 
-        foreach ($routes as $position => $route) {
-            try {
-                $prefix = $route->compiled->getStaticPrefix();
-            } catch (\Error) {
+        $index = [
+            'leading' => array_slice($routes, 0, 16, true),
+            'routes' => array_values(array_slice($routes, 16, null, true)),
+            'exact' => [],
+            'paths' => [],
+            'always' => [],
+        ];
+
+        // Do not eagerly compile routes: compilation stays lazy, exactly as with a full scan.
+        foreach ($index['routes'] as $route) {
+            if (! $route->compiled instanceof CompiledRoute || $route->compiled::class !== CompiledRoute::class) {
                 return null;
             }
+        }
 
-            $start = '{^'.preg_quote($prefix);
-            $regex = $regexes[$position];
+        foreach ($index['routes'] as $position => $route) {
+            [$bucket, $key] = $this->routeIndexKey($route->compiled);
 
-            if (strlen($regex) > 4096 || ! str_starts_with($regex, $start) || ! str_ends_with($regex, '$}sDu') ||
-                preg_match('//u', $prefix) !== 1) {
-                return null;
+            if ($bucket === 'always') {
+                $index['always'][] = $position;
+
+                continue;
             }
-
-            $suffix = substr($regex, strlen($start), -5);
-
-            if ($suffix !== '') {
-                if (preg_match($segments, $suffix) !== 1) {
-                    return null;
-                }
-
-                if (preg_match_all('~\(\?P<([A-Za-z_][A-Za-z0-9_]{0,31})>~', $suffix, $names) === false ||
-                    count($names[1]) !== count(array_unique($names[1]))) {
-                    return null;
-                }
-
-                if ($prefix === '') {
-                    $index['always'][] = $position;
-
-                    continue;
-                }
-            }
-
-            $bucket = $suffix === '' ? 'exact' : 'paths';
 
             // Most prefixes identify just one route. Allocate a list only on collision.
-            if (! isset($index[$bucket][$prefix])) {
-                $index[$bucket][$prefix] = $position;
+            if (! isset($index[$bucket][$key])) {
+                $index[$bucket][$key] = $position;
             } else {
-                if (! is_array($index[$bucket][$prefix])) {
-                    $index[$bucket][$prefix] = [$index[$bucket][$prefix]];
+                if (! is_array($index[$bucket][$key])) {
+                    $index[$bucket][$key] = [$index[$bucket][$key]];
                 }
 
-                $index[$bucket][$prefix][] = $position;
+                $index[$bucket][$key][] = $position;
             }
         }
 
         return $index;
+    }
+
+    /**
+     * Determine the index bucket and path prefix for a compiled route.
+     *
+     * @return array{'exact'|'paths'|'always', string}
+     */
+    private function routeIndexKey(CompiledRoute $compiled): array
+    {
+        try {
+            $prefix = $compiled->getStaticPrefix();
+            $regex = $compiled->getRegex();
+        } catch (\Error) {
+            return ['always', ''];
+        }
+
+        $start = '{^'.preg_quote($prefix);
+
+        if ($prefix === '' || $prefix[0] !== '/' || ! str_starts_with($regex, $start) ||
+            ! str_ends_with($regex, '$}sDu') || preg_match('//u', $prefix) !== 1) {
+            return ['always', ''];
+        }
+
+        $suffix = substr($regex, strlen($start), -5);
+
+        // A fully literal pattern only matches its own path.
+        if ($suffix === '') {
+            return ['exact', $prefix];
+        }
+
+        // The prefix is followed by a literal "/" (or ends the path when an optional group is skipped).
+        if ((str_starts_with($suffix, '/') && ! in_array($suffix[1] ?? '', ['?', '*', '+', '{'], true)) ||
+            str_starts_with($suffix, '(?:/(?P<')) {
+            return ['paths', $prefix];
+        }
+
+        // Otherwise the prefix ends mid-segment, so file the route under the enclosing segment.
+        $prefix = substr($prefix, 0, (int) strrpos($prefix, '/'));
+
+        return $prefix === '' ? ['always', ''] : ['paths', $prefix];
     }
 
     /**

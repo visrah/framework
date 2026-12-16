@@ -1214,6 +1214,27 @@ class SupportStrTest extends TestCase
         $this->assertSame(' a  b', Str::rtrim(" a  b \u{3000}\r\n"));
     }
 
+    public function testTrimFunctionsKeepStringsWithPrintableAsciiEnds()
+    {
+        $values = ['a', 'abc', "a \u{3000}\t\0b", "!\xFF~", "a\xC3", "\xC3a", "a\n", "\na", " a", "a ", "\u{200B}a", "a\u{FEFF}", "\x7Fa\x7F", "\x1Fa"];
+
+        foreach ($values as $value) {
+            $whitespace = '[\s'.Str::INVISIBLE_CHARACTERS." \n\r\t\v\0]";
+
+            $this->assertSame(
+                preg_replace('~^'.$whitespace.'+|'.$whitespace.'+$~u', '', $value) ?? trim($value), Str::trim($value)
+            );
+            $this->assertSame(preg_replace('~^'.$whitespace.'+~u', '', $value) ?? ltrim($value), Str::ltrim($value));
+            $this->assertSame(preg_replace('~'.$whitespace.'+$~u', '', $value) ?? rtrim($value), Str::rtrim($value));
+        }
+
+        $this->assertSame("a\u{3000}b", Str::trim("a\u{3000}b"));
+        $this->assertSame("a\xFFb", Str::trim("a\xFFb"));
+        $this->assertSame('', Str::trim(''));
+        $this->assertSame('', Str::ltrim(''));
+        $this->assertSame('', Str::rtrim(''));
+    }
+
     public function testSquish()
     {
         $this->assertSame('laravel php framework', Str::squish(' laravel   php  framework '));

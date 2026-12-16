@@ -32,6 +32,7 @@ use ReflectionFunction;
 use stdClass;
 use Symfony\Bridge\PsrHttpMessage\Factory\HttpFoundationFactory;
 use Symfony\Component\HttpFoundation\Response as SymfonyResponse;
+use WeakMap;
 
 use function array_key_exists;
 use function call_user_func;
@@ -126,6 +127,13 @@ class Router implements BindingRegistrar, RegistrarContract
      * @var array{input: array, aliases: array, groups: array, priority: array, result: array}|null
      */
     private ?array $resolvedMiddlewarePlan = null;
+
+    /**
+     * Resolved middleware stacks for individual routes and the configuration they were resolved with.
+     *
+     * @var \WeakMap<\Illuminate\Routing\Route, array{action: array, middleware: array, aliases: array, groups: array, priority: array, result: array}>|null
+     */
+    private ?WeakMap $routeMiddleware = null;
 
     /**
      * The registered route value binders.
@@ -848,7 +856,89 @@ class Router implements BindingRegistrar, RegistrarContract
      */
     public function gatherRouteMiddleware(Route $route)
     {
-        return $this->resolveMiddleware($route->gatherMiddleware(), $route->excludedMiddleware());
+        if ($this::class !== self::class || $route::class !== Route::class) {
+            return $this->resolveMiddleware($route->gatherMiddleware(), $route->excludedMiddleware());
+        }
+
+        $action = $route->getAction();
+        $middleware = $route->gatherMiddleware();
+        $cached = $this->routeMiddleware[$route] ?? null;
+
+        // The cache holds the original arrays, so an unchanged configuration compares by
+        // identity. Any change to the route action, the gathered middleware, the aliases,
+        // the groups, or the priority produces a different array and resolves again.
+        if ($cached !== null && $cached['action'] === $action && $cached['middleware'] === $middleware &&
+            $cached['aliases'] === $this->middleware && $cached['groups'] === $this->middlewareGroups &&
+            $cached['priority'] === $this->middlewarePriority) {
+            return $cached['result'];
+        }
+
+        $excluded = $route->excludedMiddleware();
+        $result = $this->resolveMiddleware($middleware, $excluded);
+
+        if ($this->routeMiddlewareIsCacheable($middleware, $excluded)) {
+            $this->routeMiddleware ??= new WeakMap;
+
+            $this->routeMiddleware[$route] = [
+                'action' => $action,
+                'middleware' => $middleware,
+                'aliases' => $this->middleware,
+                'groups' => $this->middlewareGroups,
+                'priority' => $this->middlewarePriority,
+                'result' => $result,
+            ];
+        }
+
+        return $result;
+    }
+
+    /**
+     * Determine if resolving the given route middleware depends only on the router configuration.
+     *
+     * Resolution must not be able to invoke application code, such as an autoloader.
+     */
+    private function routeMiddlewareIsCacheable(array $middleware, array $excluded): bool
+    {
+        $isString = static fn ($value) => is_string($value);
+
+        if (! is_array($this->middlewarePriority) || ! array_all($middleware, $isString) ||
+            ! array_all($excluded, $isString) || ! array_all($this->middleware, $isString) ||
+            ! array_all($this->middlewarePriority, $isString)) {
+            return false;
+        }
+
+        foreach ($this->middlewareGroups as $group) {
+            if (! is_array($group) || ! array_all($group, $isString)) {
+                return false;
+            }
+        }
+
+        $names = $this->resolveMiddlewareNames($middleware);
+
+        if ($names !== []) {
+            $metadata = $this->middlewareSortMetadata($names);
+
+            if ($metadata === null) {
+                return false;
+            }
+
+            foreach ($metadata[1] as $class) {
+                if (! class_exists($class, false) && ! interface_exists($class, false)) {
+                    return false;
+                }
+            }
+        }
+
+        // Exclusions are checked with class_exists() and reflection, which may autoload.
+        if ($excluded !== []) {
+            foreach ([...$names, ...$this->resolveMiddlewareNames($excluded)] as $name) {
+                if (! class_exists($name, false) && ! interface_exists($name, false)) {
+                    return false;
+                }
+            }
+        }
+
+        return true;
     }
 
     /**

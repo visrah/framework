@@ -484,7 +484,7 @@ class RouteCollectionTest extends TestCase
         $this->assertSame($fallback, $routes->match(Request::create('/missing/path')));
     }
 
-    public function testWarmedRouteIndexRevalidatesChangedCompiledPatternsAndAddedRoutes()
+    public function testWarmedRouteIndexIsRebuiltWhenTheCollectionChanges()
     {
         $routes = $this->routeCollection;
 
@@ -498,15 +498,6 @@ class RouteCollectionTest extends TestCase
         $routes->match(Request::create('/last'));
         $this->assertSame($last, $routes->match(Request::create('/last')));
 
-        $changed->compiled = (new Route('GET', 'changed', fn () => null))->toSymfonyRoute()->compile();
-
-        $this->assertSame($changed, $routes->match(Request::create('/changed')));
-
-        $compiled = (new Route('GET', 'changed-again', fn () => null))->toSymfonyRoute()->compile();
-        $changed->compiled->__unserialize($compiled->__serialize());
-
-        $this->assertSame($changed, $routes->match(Request::create('/changed-again')));
-
         $added = $routes->add(new Route('GET', 'added', fn () => null));
 
         $this->assertSame($added, $routes->match(Request::create('/added')));
@@ -514,6 +505,19 @@ class RouteCollectionTest extends TestCase
         $replacement = $routes->add(new Route('GET', 'added', fn () => null));
 
         $this->assertSame($replacement, $routes->match(Request::create('/added')));
+
+        // The index is keyed to the collection, not to each request: compiled patterns replaced
+        // by hand are picked up once the collection changes or its lookups are refreshed.
+        $changed->compiled = (new Route('GET', 'changed', fn () => null))->toSymfonyRoute()->compile();
+        $routes->refreshNameLookups();
+
+        $this->assertSame($changed, $routes->match(Request::create('/changed')));
+
+        $compiled = (new Route('GET', 'changed-again', fn () => null))->toSymfonyRoute()->compile();
+        $changed->compiled->__unserialize($compiled->__serialize());
+        $routes->refreshActionLookups();
+
+        $this->assertSame($changed, $routes->match(Request::create('/changed-again')));
     }
 
     public function testWarmedRouteIndexDoesNotSkipCustomValidators()
@@ -741,6 +745,156 @@ class RouteCollectionTest extends TestCase
         $dynamic = $compiled->match(Request::create('/dynamic/hello', 'GET'));
         $this->assertSame('dynamic.show', $dynamic->getName());
         $this->assertSame(['slug' => 'hello'], $dynamic->parameters());
+    }
+
+    public function testWarmedRouteIndexMatchesConstrainedAndPartialSegmentRoutes(): void
+    {
+        $routes = $this->routeCollection;
+
+        for ($i = 0; $i < 70; $i++) {
+            $routes->add(new Route('GET', "filler{$i}/{id}", fn () => null));
+        }
+
+        $comment = $routes->add(new Route('GET', 'posts/{post}/add-comment', fn () => null));
+        $uuid = $routes->add((new Route('GET', 'orders/{order}', fn () => null))->whereUuid('order'));
+        $alpha = $routes->add((new Route('GET', 'tags/{tag}', fn () => null))->whereAlpha('tag'));
+        $in = $routes->add((new Route('GET', 'status/{state}', fn () => null))->whereIn('state', ['open', 'closed']));
+        $format = $routes->add(new Route('GET', 'api/report.{format}', fn () => null));
+        $glued = $routes->add(new Route('GET', 'v{version}/ping', fn () => null));
+        $slugged = $routes->add(new Route('GET', 'files/{slug}-{id}', fn () => null));
+        $optional = $routes->add(new Route('GET', 'archive/{year?}', fn () => null));
+        $catchAll = $routes->add(new Route('GET', '{page}', fn () => null));
+
+        // Warm every route, then match again against the built index.
+        foreach ([1, 2] as $pass) {
+            $this->assertSame($comment, $routes->match(Request::create('/posts/5/add-comment')));
+            $this->assertSame(['post' => '5'], $comment->parameters());
+            $this->assertSame($uuid, $routes->match(Request::create('/orders/123e4567-e89b-12d3-a456-426614174000')));
+            $this->assertSame($alpha, $routes->match(Request::create('/tags/php')));
+            $this->assertSame($in, $routes->match(Request::create('/status/open')));
+            $this->assertSame($format, $routes->match(Request::create('/api/report.json')));
+            $this->assertSame($glued, $routes->match(Request::create('/v2/ping')));
+            $this->assertSame($slugged, $routes->match(Request::create('/files/a-7')));
+            $this->assertSame(['slug' => 'a', 'id' => '7'], $slugged->parameters());
+            $this->assertSame($optional, $routes->match(Request::create('/archive')));
+            $this->assertSame($optional, $routes->match(Request::create('/archive/2024')));
+            $this->assertSame($catchAll, $routes->match(Request::create('/about')));
+            $this->assertSame($catchAll, $routes->match(Request::create('/status')));
+
+            try {
+                $routes->match(Request::create('/orders/not-a-uuid'));
+                $this->fail('The order constraint should not match.');
+            } catch (NotFoundHttpException) {
+                //
+            }
+        }
+
+        $indexes = (new \ReflectionProperty(RouteCollection::class, 'routeIndexes'))->getValue($routes);
+
+        $this->assertIsArray($indexes['GET']);
+        $this->assertCount(count($routes->get('GET')) - 16, $indexes['GET']['routes']);
+    }
+
+    public function testWarmedRouteIndexIsUsedForAlternateVerbs(): void
+    {
+        $routes = $this->routeCollection;
+
+        for ($i = 0; $i < 70; $i++) {
+            $routes->add(new Route('GET', "filler{$i}/{id}", fn () => null));
+            $routes->add(new Route('POST', "filler{$i}/{id}/save", fn () => null));
+        }
+
+        $routes->add(new Route(['PUT', 'PATCH'], 'users/{id}', fn () => null));
+        $routes->add(new Route('DELETE', 'users/{id}', fn () => null));
+
+        foreach ([1, 2] as $pass) {
+            try {
+                $routes->match(Request::create('/filler3/9/save', 'GET'));
+                $this->fail('Expected a method not allowed exception.');
+            } catch (MethodNotAllowedHttpException $e) {
+                $this->assertSame('The GET method is not supported for route filler3/9/save. Supported methods: POST.', $e->getMessage());
+                $this->assertSame(['Allow' => 'POST'], $e->getHeaders());
+            }
+
+            try {
+                $routes->match(Request::create('/users/1', 'POST'));
+                $this->fail('Expected a method not allowed exception.');
+            } catch (MethodNotAllowedHttpException $e) {
+                $this->assertSame(['Allow' => 'PUT, PATCH, DELETE'], $e->getHeaders());
+            }
+
+            $options = $routes->match(Request::create('/filler3/9', 'OPTIONS'));
+            $this->assertSame('GET,HEAD', $options->getAction('uses')()->headers->get('Allow'));
+
+            try {
+                $routes->match(Request::create('/missing/9', 'GET'));
+                $this->fail('Expected a not found exception.');
+            } catch (NotFoundHttpException $e) {
+                $this->assertSame('The route missing/9 could not be found.', $e->getMessage());
+            }
+        }
+    }
+
+    public function testCompiledRouteCollectionReportsAlternateVerbsWithoutScanningRoutes(): void
+    {
+        $this->routeCollection->add(new Route('GET', 'users/{id}', ['uses' => 'UsersController@show', 'as' => 'users.show']));
+        $this->routeCollection->add(new Route(['PUT', 'PATCH'], 'users/{id}', ['uses' => 'UsersController@update', 'as' => 'users.update']));
+        $this->routeCollection->add(new Route(['PURGE'], 'users/{id}', ['uses' => 'UsersController@purge', 'as' => 'users.purge']));
+        $this->routeCollection->add(new Route(['PURGE'], 'cache', ['uses' => 'CacheController@purge', 'as' => 'cache.purge']));
+        $this->routeCollection->add(new Route('POST', 'secure', ['uses' => 'SecureController@store', 'as' => 'secure', 'https']));
+
+        $routes = $this->toCompiledRouteCollection();
+
+        try {
+            $routes->match(Request::create('/users/1', 'DELETE'));
+            $this->fail('Expected a method not allowed exception.');
+        } catch (MethodNotAllowedHttpException $e) {
+            $this->assertSame('The DELETE method is not supported for route users/1. Supported methods: GET, HEAD, PUT, PATCH.', $e->getMessage());
+        }
+
+        $options = $routes->match(Request::create('/users/1', 'OPTIONS'));
+        $this->assertSame('GET,HEAD,PUT,PATCH', $options->getAction('uses')()->headers->get('Allow'));
+
+        // Routes that only allow verbs the router does not know about are not reported.
+        try {
+            $routes->match(Request::create('/cache', 'GET'));
+            $this->fail('Expected a not found exception.');
+        } catch (NotFoundHttpException $e) {
+            $this->assertSame('The route cache could not be found.', $e->getMessage());
+        }
+
+        // A route requiring another scheme is not an alternative.
+        try {
+            $routes->match(Request::create('http://localhost/secure', 'GET'));
+            $this->fail('Expected a not found exception.');
+        } catch (NotFoundHttpException $e) {
+            $this->assertSame('The route secure could not be found.', $e->getMessage());
+        }
+
+        try {
+            $routes->match(Request::create('/nowhere', 'GET'));
+            $this->fail('Expected a not found exception.');
+        } catch (NotFoundHttpException $e) {
+            $this->assertSame('The route nowhere could not be found.', $e->getMessage());
+        }
+    }
+
+    public function testCompiledRouteCollectionChecksRoutesWhenTheMatcherIsNotAuthoritative(): void
+    {
+        $this->routeCollection->add((new Route('GET', 'files/{path}', ['uses' => 'FilesController@show', 'as' => 'files']))->where('path', '.*'));
+        $this->routeCollection->add((new Route('POST', 'files/{path}', ['uses' => 'FilesController@store', 'as' => 'files.store']))->where('path', '.*'));
+
+        $routes = $this->toCompiledRouteCollection();
+
+        // Symfony refuses dot segments and decoded trailing slashes, but the route validators accept them.
+        foreach (['/files/a/../b', '/files/a%2F'] as $path) {
+            try {
+                $routes->match(Request::create($path, 'PUT'));
+                $this->fail('Expected a method not allowed exception.');
+            } catch (MethodNotAllowedHttpException $e) {
+                $this->assertSame(['Allow' => 'GET, HEAD, POST'], $e->getHeaders());
+            }
+        }
     }
 
     protected function toCompiledRouteCollection(): CompiledRouteCollection

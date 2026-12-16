@@ -4,6 +4,10 @@ namespace Illuminate\Routing;
 
 use Illuminate\Container\Container;
 use Illuminate\Http\Request;
+use Illuminate\Routing\Matching\HostValidator;
+use Illuminate\Routing\Matching\MethodValidator;
+use Illuminate\Routing\Matching\SchemeValidator;
+use Illuminate\Routing\Matching\UriValidator;
 use Illuminate\Support\Collection;
 use Symfony\Component\HttpKernel\Exception\MethodNotAllowedHttpException;
 use Symfony\Component\HttpKernel\Exception\NotFoundHttpException;
@@ -14,8 +18,10 @@ use Symfony\Component\Routing\RequestContext;
 
 use function array_slice;
 use function count;
+use function is_array;
 use function is_null;
 use function is_string;
+use function sprintf;
 
 class CompiledRouteCollection extends AbstractRouteCollection
 {
@@ -79,6 +85,11 @@ class CompiledRouteCollection extends AbstractRouteCollection
      * Cached URL matcher instance reused for standard requests.
      */
     private ?CompiledUrlMatcher $matcher = null;
+
+    /**
+     * Whether a cached route shares its method, domain, and URI with another cached route.
+     */
+    private ?bool $hasShadowedRoutes = null;
 
     /**
      * Create a new CompiledRouteCollection instance.
@@ -160,12 +171,31 @@ class CompiledRouteCollection extends AbstractRouteCollection
             if ($result = $matcher->matchRequest($trimmedRequest)) {
                 $route = $this->getByName($result['_route']);
             }
-        } catch (ResourceNotFoundException|MethodNotAllowedException) {
+        } catch (ResourceNotFoundException|MethodNotAllowedException $e) {
             if ($this::class !== self::class || $this->routes->count() > 0) {
                 try {
                     return $this->routes->match($request);
                 } catch (NotFoundHttpException) {
                     //
+                }
+            } elseif ($this->matcherIsAuthoritative($trimmedRequest)) {
+                // Without dynamic routes the compiled matcher has already checked every route,
+                // so the alternate verbs are known without building and scanning each route.
+                $others = $e instanceof MethodNotAllowedException && ! $this->hasShadowedRoutes()
+                    ? array_values(array_intersect(
+                        array_diff(Router::$verbs, [$request->getMethod()]), $e->getAllowedMethods()
+                    ))
+                    : null;
+
+                if ($e instanceof ResourceNotFoundException || $others === []) {
+                    throw new NotFoundHttpException(sprintf(
+                        'The route %s could not be found.',
+                        $request->path()
+                    ));
+                }
+
+                if ($others !== null) {
+                    return $this->getRouteForMethods($request, $others);
                 }
             }
         }
@@ -183,6 +213,53 @@ class CompiledRouteCollection extends AbstractRouteCollection
         }
 
         return $this->handleMatchedRoute($request, $route);
+    }
+
+    /**
+     * Determine if a failed compiled match gives the same answer as checking each route.
+     */
+    private function matcherIsAuthoritative(Request $request): bool
+    {
+        if ($this->router === null || $this->router::class !== Router::class ||
+            ! is_array(Route::$validators) || array_map('get_debug_type', Route::$validators) !== [
+                UriValidator::class, MethodValidator::class, SchemeValidator::class, HostValidator::class,
+            ]) {
+            return false;
+        }
+
+        $path = rawurldecode($request->getPathInfo());
+
+        // Symfony refuses paths with "." or ".." segments and applies its own trailing slash
+        // rules to decoded paths, both of which the route validators may still accept.
+        return ! str_contains($path, '/.') && ($path === '/' || ! str_ends_with($path, '/'));
+    }
+
+    /**
+     * Determine if a route is hidden from another route with the same method, domain, and URI.
+     */
+    private function hasShadowedRoutes(): bool
+    {
+        if ($this->hasShadowedRoutes !== null) {
+            return $this->hasShadowedRoutes;
+        }
+
+        foreach ($this->routeNamesByMethod() as $names) {
+            $keys = [];
+
+            foreach ($names as $name) {
+                $attributes = $this->attributes[$name];
+                $domain = $attributes['action']['domain'] ?? null;
+                $key = (is_null($domain) ? '' : str_replace(['http://', 'https://'], '', $domain)).$attributes['uri'];
+
+                if (isset($keys[$key])) {
+                    return $this->hasShadowedRoutes = true;
+                }
+
+                $keys[$key] = true;
+            }
+        }
+
+        return $this->hasShadowedRoutes = false;
     }
 
     /**

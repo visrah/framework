@@ -8,6 +8,7 @@ use ReflectionFunction;
 use ReflectionMethod;
 
 use function count;
+use function is_array;
 use function is_string;
 
 class RouteSignatureParameters
@@ -20,12 +21,54 @@ class RouteSignatureParameters
     private static array $emptyControllerSignatures = [];
 
     /**
+     * Filtered signature parameters of controller methods, keyed by condition and action.
+     *
+     * @var array<string, array<int, \ReflectionParameter>>
+     */
+    private static array $controllerSignatures = [];
+
+    /**
      * Extract the route action's signature parameters.
      *
      * @param  array  $conditions
      * @return array
      */
     public static function fromAction(array $action, $conditions = [])
+    {
+        // Controller method signatures never change, so the filtered parameters are kept per condition...
+        if (static::class === self::class && is_string($uses = $action['uses'] ?? null) && is_array($conditions) &&
+            array_diff_key($conditions, ['subClass' => true, 'backedEnum' => true]) === [] &&
+            (empty($conditions['subClass']) || is_string($conditions['subClass'])) &&
+            ! RouteAction::containsSerializedClosure($action)) {
+            $key = match (true) {
+                ! empty($conditions['subClass']) => 's:'.$conditions['subClass'],
+                ! empty($conditions['backedEnum']) => 'e:',
+                default => 'a:',
+            }.$uses;
+
+            if (isset(self::$controllerSignatures[$key])) {
+                return self::$controllerSignatures[$key];
+            }
+
+            $parameters = self::fromActionUncached($action, $conditions);
+
+            if (count(self::$controllerSignatures) < 512) {
+                self::$controllerSignatures[$key] = $parameters;
+            }
+
+            return $parameters;
+        }
+
+        return self::fromActionUncached($action, $conditions);
+    }
+
+    /**
+     * Extract the route action's signature parameters without consulting the cache.
+     *
+     * @param  array  $conditions
+     * @return array
+     */
+    private static function fromActionUncached(array $action, $conditions = [])
     {
         $callback = RouteAction::containsSerializedClosure($action)
             ? unserialize($action['uses'], ['allowed_classes' => [

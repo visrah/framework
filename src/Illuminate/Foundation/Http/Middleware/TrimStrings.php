@@ -36,6 +36,13 @@ class TrimStrings extends TransformsRequest
     protected static $skipCallbacks = [];
 
     /**
+     * The merged attributes that should not be trimmed, with the arrays they were merged from.
+     *
+     * @var array{0: array, 1: array, 2: array}|null
+     */
+    private ?array $mergedExcept = null;
+
+    /**
      * Handle an incoming request.
      *
      * @param  \Illuminate\Http\Request  $request
@@ -65,9 +72,13 @@ class TrimStrings extends TransformsRequest
             return $value;
         }
 
-        $except = array_merge($this->except, static::$neverTrim);
+        // Merge once per configuration rather than once per input value...
+        if ($this->mergedExcept === null || $this->mergedExcept[0] !== $this->except ||
+            $this->mergedExcept[1] !== static::$neverTrim) {
+            $this->mergedExcept = [$this->except, static::$neverTrim, array_merge($this->except, static::$neverTrim)];
+        }
 
-        if ($this->shouldSkip($key, $except)) {
+        if ($this->shouldSkip($key, $this->mergedExcept[2])) {
             return $value;
         }
 

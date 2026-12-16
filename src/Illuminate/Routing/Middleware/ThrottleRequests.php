@@ -13,6 +13,7 @@ use Illuminate\Support\InteractsWithTime;
 use RuntimeException;
 use Symfony\Component\HttpFoundation\Response;
 
+use function count;
 use function func_get_args;
 use function func_num_args;
 use function get_class;
@@ -158,23 +159,40 @@ class ThrottleRequests
             }
         }
 
-        foreach ($limits as $limit) {
+        // The count returned by a hit gives the remaining attempts without reading the
+        // counter again, as long as no other limit in this request shares the key...
+        $hits = [];
+        $countsHits = $this::class === self::class && $this->limiter::class === RateLimiter::class;
+
+        if ($countsHits) {
+            $keys = [];
+
+            foreach ($limits as $limit) {
+                $keys[] = $limit->key;
+            }
+
+            $countsHits = count($keys) === count(array_unique($keys));
+        }
+
+        foreach ($limits as $index => $limit) {
             if (! $limit->afterCallback) {
-                $this->limiter->hit($limit->key, $limit->decaySeconds);
+                $hits[$index] = $this->limiter->hit($limit->key, $limit->decaySeconds);
             }
         }
 
         $response = $next($request);
 
-        foreach ($limits as $limit) {
+        foreach ($limits as $index => $limit) {
             if ($limit->afterCallback && ($limit->afterCallback)($response)) {
-                $this->limiter->hit($limit->key, $limit->decaySeconds);
+                $hits[$index] = $this->limiter->hit($limit->key, $limit->decaySeconds);
             }
 
             $response = $this->addHeaders(
                 $response,
                 $limit->maxAttempts,
-                $this->calculateRemainingAttempts($limit->key, $limit->maxAttempts)
+                $countsHits && isset($hits[$index])
+                    ? max(0, $limit->maxAttempts - $hits[$index])
+                    : $this->calculateRemainingAttempts($limit->key, $limit->maxAttempts)
             );
         }
 

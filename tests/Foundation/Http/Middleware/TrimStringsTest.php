@@ -26,6 +26,31 @@ class TrimStringsTest extends TestCase
         });
     }
 
+    public function testExceptionsAddedBetweenRequestsAreApplied()
+    {
+        $middleware = new TrimStrings;
+
+        try {
+            $middleware->handle(new Request(['name' => ' a ', 'code' => ' b ', 'password' => ' c ']), function (Request $request): void {
+                $this->assertSame(['name' => 'a', 'code' => 'b', 'password' => ' c '], $request->query->all());
+            });
+
+            TrimStrings::except('code');
+
+            $middleware->handle(new Request(['name' => ' a ', 'code' => ' b ', 'password' => ' c ']), function (Request $request): void {
+                $this->assertSame(['name' => 'a', 'code' => ' b ', 'password' => ' c '], $request->query->all());
+            });
+
+            TrimStrings::flushState();
+
+            $middleware->handle(new Request(['name' => ' a ', 'code' => ' b ']), function (Request $request): void {
+                $this->assertSame(['name' => 'a', 'code' => 'b'], $request->query->all());
+            });
+        } finally {
+            TrimStrings::flushState();
+        }
+    }
+
     public function testTrimStringsIgnoringExceptAttribute()
     {
         $middleware = new TrimStringsWithExceptAttribute;
