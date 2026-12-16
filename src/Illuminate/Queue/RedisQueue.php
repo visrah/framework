@@ -72,6 +72,20 @@ class RedisQueue extends Queue implements QueueContract, ClearableQueue
     protected $migrationBatchSize = -1;
 
     /**
+     * The minimum number of seconds between delayed / expired job migrations per queue (0 = every pop).
+     *
+     * @var int|float
+     */
+    protected $migrationInterval = 0;
+
+    /**
+     * The time each queue last migrated delayed / expired jobs, when throttled.
+     *
+     * @var array<string, int|float>
+     */
+    protected $lastMigratedAt = [];
+
+    /**
      * Indicates if a secondary queue had a job available between checks of the primary queue.
      *
      * Only applicable when monitoring multiple named queues with a single instance.
@@ -559,6 +573,23 @@ class RedisQueue extends Queue implements QueueContract, ClearableQueue
     }
 
     /**
+     * Only migrate delayed / expired jobs once every given number of seconds per queue.
+     *
+     * Zero (the default) migrates on every pop. A positive interval saves Redis round
+     * trips, at the cost of delayed and expired jobs becoming available up to that much later.
+     *
+     * @param  int|float  $seconds
+     * @return $this
+     */
+    public function setMigrationInterval($seconds)
+    {
+        $this->migrationInterval = max(0, $seconds);
+        $this->lastMigratedAt = [];
+
+        return $this;
+    }
+
+    /**
      * Migrate any delayed or expired jobs onto the primary queue.
      *
      * @param  string  $queue
@@ -566,6 +597,16 @@ class RedisQueue extends Queue implements QueueContract, ClearableQueue
      */
     protected function migrate($queue)
     {
+        if ($this->migrationInterval > 0) {
+            $now = $this->currentTime();
+
+            if (isset($this->lastMigratedAt[$queue]) && $now - $this->lastMigratedAt[$queue] < $this->migrationInterval) {
+                return;
+            }
+
+            $this->lastMigratedAt[$queue] = $now;
+        }
+
         if ($this::class === self::class && $this->redis::class === RedisManager::class &&
             ! is_null($this->retryAfter) && ! Carbon::hasTestNow()) {
             $connection = $this->getConnection();

@@ -6,10 +6,12 @@ use Closure;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Number;
 use Illuminate\Support\Str;
+use ReflectionMethod;
 use Symfony\Component\HttpFoundation\File\File;
 use Symfony\Component\HttpFoundation\File\UploadedFile;
 
 use function array_slice;
+use function count;
 use function extension_loaded;
 use function func_get_args;
 use function in_array;
@@ -18,10 +20,18 @@ use function is_bool;
 use function is_null;
 use function is_scalar;
 use function is_string;
+use function str_contains;
 
 trait FormatsMessages
 {
     use ReplacesAttributes;
+
+    /**
+     * The memoised "validation.custom" translator lines, keyed by locale.
+     *
+     * @var array{translator: \Illuminate\Contracts\Translation\Translator, overridden: bool, locales: array<string, array>}|null
+     */
+    protected $customTranslatorMessagesCache = null;
 
     /**
      * Get the validation message for an attribute and rule.
@@ -175,9 +185,7 @@ trait FormatsMessages
                 '/^validation\.custom\./', '', $key
             );
 
-            $message = $this->getWildcardCustomMessages(Arr::dot(
-                (array) $this->translator->get('validation.custom')
-            ), $shortKey, $key);
+            $message = $this->getWildcardCustomMessageFromTranslator($shortKey, $key);
 
             if ($message !== $key) {
                 return $message;
@@ -185,6 +193,79 @@ trait FormatsMessages
         }
 
         return Arr::last(Arr::wrap($keys));
+    }
+
+    /**
+     * Find a custom translator message for the given key, honouring wildcard keys.
+     *
+     * The flattened "validation.custom" lines are memoised per translator and locale,
+     * and split into exact and wildcard keys so that each failing rule does not need
+     * to flatten and scan the whole array again. The first matching entry in the
+     * flattened order still wins, exactly as in getWildcardCustomMessages().
+     *
+     * @param  string  $search
+     * @param  string  $default
+     * @return mixed
+     */
+    protected function getWildcardCustomMessageFromTranslator($search, $default)
+    {
+        $cache = $this->customTranslatorMessagesCache;
+
+        if ($cache === null || $cache['translator'] !== $this->translator) {
+            $cache = $this->customTranslatorMessagesCache = [
+                'translator' => $this->translator,
+                'overridden' => (new ReflectionMethod($this, 'getWildcardCustomMessages'))->getDeclaringClass()->getName() !== self::class,
+                'locales' => [],
+            ];
+        }
+
+        $locale = $this->translator->getLocale();
+
+        if (! isset($cache['locales'][$locale])) {
+            if (count($cache['locales']) >= 8) {
+                $cache['locales'] = [];
+            }
+
+            $messages = Arr::dot((array) $this->translator->get('validation.custom'));
+
+            $values = $exact = $wildcards = [];
+
+            foreach ($messages as $key => $message) {
+                $values[] = $message;
+
+                if (is_string($key)) {
+                    $exact[$key] = count($values) - 1;
+
+                    if (str_contains($key, '*')) {
+                        $wildcards[] = [$key, count($values) - 1];
+                    }
+                }
+            }
+
+            $cache['locales'][$locale] = [$messages, $values, $exact, $wildcards];
+
+            $this->customTranslatorMessagesCache = $cache;
+        }
+
+        [$messages, $values, $exact, $wildcards] = $cache['locales'][$locale];
+
+        if ($cache['overridden']) {
+            return $this->getWildcardCustomMessages($messages, $search, $default);
+        }
+
+        $exactPosition = $exact[$search] ?? PHP_INT_MAX;
+
+        foreach ($wildcards as [$key, $position]) {
+            if ($position >= $exactPosition) {
+                break;
+            }
+
+            if (Str::is($key, $search)) {
+                return $values[$position];
+            }
+        }
+
+        return $exactPosition === PHP_INT_MAX ? $default : $values[$exactPosition];
     }
 
     /**

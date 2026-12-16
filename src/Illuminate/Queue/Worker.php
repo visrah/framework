@@ -31,6 +31,7 @@ use Illuminate\Support\Carbon;
 use Throwable;
 
 use function call_user_func;
+use function count;
 use function extension_loaded;
 use function ini_get;
 use function is_null;
@@ -77,6 +78,27 @@ class Worker
      * @var \Illuminate\Contracts\Debug\ExceptionHandler
      */
     protected $exceptions;
+
+    /**
+     * The minimum number of seconds between restart and pause signal checks (0 = every loop).
+     *
+     * @var float
+     */
+    protected $interruptionPollInterval = 0;
+
+    /**
+     * The time the restart signal was last checked, when throttled.
+     *
+     * @var float|null
+     */
+    protected $lastRestartCheckAt = null;
+
+    /**
+     * The throttled paused queue lookups, keyed by connection and queue list.
+     *
+     * @var array<string, array{0: float, 1: array<int, string>}>
+     */
+    protected $pausedQueuesChecks = [];
 
     /**
      * The callback used to determine if the application is in maintenance mode.
@@ -542,7 +564,26 @@ class Worker
             return [];
         }
 
-        return $this->manager->getPausedQueues($connectionName, $queues);
+        if ($this->interruptionPollInterval <= 0) {
+            return $this->manager->getPausedQueues($connectionName, $queues);
+        }
+
+        $key = $connectionName."\0".implode(',', $queues);
+
+        $now = $this->currentTime();
+
+        if (isset($this->pausedQueuesChecks[$key]) &&
+            $now - $this->pausedQueuesChecks[$key][0] < $this->interruptionPollInterval) {
+            return $this->pausedQueuesChecks[$key][1];
+        }
+
+        if (count($this->pausedQueuesChecks) >= 64) {
+            $this->pausedQueuesChecks = [];
+        }
+
+        $this->pausedQueuesChecks[$key] = [$now, $paused = $this->manager->getPausedQueues($connectionName, $queues)];
+
+        return $paused;
     }
 
     /**
@@ -973,6 +1014,19 @@ class Worker
             return false;
         }
 
+        if ($this->interruptionPollInterval > 0) {
+            $now = $this->currentTime();
+
+            // A positive result stops the worker, so skipping a check inside the interval
+            // can only delay a restart by at most the configured number of seconds.
+            if ($this->lastRestartCheckAt !== null &&
+                $now - $this->lastRestartCheckAt < $this->interruptionPollInterval) {
+                return false;
+            }
+
+            $this->lastRestartCheckAt = $now;
+        }
+
         return $this->getTimestampOfLastQueueRestart() != $lastRestart;
     }
 
@@ -1171,6 +1225,24 @@ class Worker
     public function setCache(CacheContract $cache)
     {
         $this->cache = $cache;
+
+        return $this;
+    }
+
+    /**
+     * Only check the cache for restart and pause signals once every given number of seconds.
+     *
+     * Zero (the default) checks on every loop iteration. A positive interval reduces cache
+     * round trips for busy workers, at the cost of noticing signals up to that much later.
+     *
+     * @param  int|float  $seconds
+     * @return $this
+     */
+    public function pollInterruptionsEvery($seconds)
+    {
+        $this->interruptionPollInterval = max(0, (float) $seconds);
+        $this->lastRestartCheckAt = null;
+        $this->pausedQueuesChecks = [];
 
         return $this;
     }

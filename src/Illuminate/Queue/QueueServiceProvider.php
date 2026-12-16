@@ -274,13 +274,19 @@ class QueueServiceProvider extends ServiceProvider implements DeferrableProvider
                 memory_reset_peak_usage();
             };
 
-            return new Worker(
+            $worker = new Worker(
                 $app['queue'],
                 $app['events'],
                 $app[ExceptionHandler::class],
                 $isDownForMaintenance,
                 $resetScope
             );
+
+            if ($app->bound('config') && ($interval = $app['config']['queue.interruption_poll_interval'] ?? 0) > 0) {
+                $worker->pollInterruptionsEvery($interval);
+            }
+
+            return $worker;
         });
     }
 

@@ -40,7 +40,7 @@ class RedisConnector implements ConnectorInterface
      */
     public function connect(array $config)
     {
-        return new RedisQueue(
+        $queue = new RedisQueue(
             $this->redis, $config['queue'],
             $config['connection'] ?? $this->connection,
             $config['retry_after'] ?? 60,
@@ -48,5 +48,11 @@ class RedisConnector implements ConnectorInterface
             $config['after_commit'] ?? null,
             $config['migration_batch_size'] ?? -1
         );
+
+        if (($config['migration_interval'] ?? 0) > 0) {
+            $queue->setMigrationInterval($config['migration_interval']);
+        }
+
+        return $queue;
     }
 }

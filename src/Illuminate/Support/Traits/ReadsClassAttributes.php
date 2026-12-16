@@ -5,8 +5,10 @@ namespace Illuminate\Support\Traits;
 use Exception;
 use ReflectionClass;
 
+use function array_key_exists;
 use function count;
 use function is_null;
+use function is_string;
 
 trait ReadsClassAttributes
 {
@@ -20,19 +22,16 @@ trait ReadsClassAttributes
      */
     protected function getAttributeValue($target, string $attributeClass, ?string $property = null, $default = null)
     {
-        $reflection = null;
+        $metadata = self::classAttributeMetadata(is_string($target) ? $target : $target::class);
 
         if (isset($target->{$property})) {
-            $reflection = new ReflectionClass($target);
-            $defaultProperties = $reflection->getDefaultProperties();
-
-            if ($target->{$property} !== ($defaultProperties[$property] ?? null)) {
+            if ($target->{$property} !== ($metadata['defaults'][$property] ?? null)) {
                 return $target->{$property};
             }
         }
 
         if ($instance = $this->getAttributeInstance($target, $attributeClass, $attributeDeclaringClass)) {
-            if ($this->propertyOverridesAttribute($target, $reflection ?? new ReflectionClass($target), $property, $attributeDeclaringClass)) {
+            if ($this->propertyOverridesAttribute($target, $metadata['reflection'], $property, $attributeDeclaringClass)) {
                 return $target->{$property};
             }
 
@@ -64,25 +63,50 @@ trait ReadsClassAttributes
      */
     protected function getAttributeInstance($target, string $attributeClass, ?ReflectionClass &$declaringClass = null)
     {
-        $reflection = new ReflectionClass($target);
+        $metadata = self::classAttributeMetadata(is_string($target) ? $target : $target::class);
 
+        if (! array_key_exists($attributeClass, $metadata['attributes'])) {
+            $metadata['attributes'][$attributeClass] = $this->findClassAttribute($metadata['reflection'], $attributeClass);
+
+            self::classAttributeMetadata(is_string($target) ? $target : $target::class, $metadata);
+        }
+
+        if (is_null($found = $metadata['attributes'][$attributeClass])) {
+            return null;
+        }
+
+        $declaringClass = $found[1];
+
+        try {
+            // Attributes are instantiated on every read so that callers always receive a
+            // fresh object, exactly as if the attribute had been reflected again.
+            return $found[0]->newInstance();
+        } catch (Exception) {
+            return null;
+        }
+    }
+
+    /**
+     * Find the first matching attribute on the class, its traits, or its parents.
+     *
+     * @param  class-string  $attributeClass
+     * @return array{0: \ReflectionAttribute, 1: \ReflectionClass}|null
+     */
+    private function findClassAttribute(ReflectionClass $reflection, string $attributeClass)
+    {
         try {
             do {
                 $attributes = $reflection->getAttributes($attributeClass);
 
                 if (count($attributes) > 0) {
-                    $declaringClass = $reflection;
-
-                    return $attributes[0]->newInstance();
+                    return [$attributes[0], $reflection];
                 }
 
                 foreach ($reflection->getTraits() as $trait) {
                     $attributes = $trait->getAttributes($attributeClass);
 
                     if (count($attributes) > 0) {
-                        $declaringClass = $reflection;
-
-                        return $attributes[0]->newInstance();
+                        return [$attributes[0], $reflection];
                     }
                 }
             } while ($reflection = $reflection->getParentClass());
@@ -91,6 +115,37 @@ trait ReadsClassAttributes
         }
 
         return null;
+    }
+
+    /**
+     * Get (or store) the cached reflection metadata for the given class.
+     *
+     * @param  class-string  $class
+     * @return array{reflection: \ReflectionClass, defaults: array<string, mixed>, attributes: array<class-string, array|null>}
+     */
+    private static function classAttributeMetadata(string $class, ?array $metadata = null): array
+    {
+        static $cache = [];
+
+        if ($metadata !== null) {
+            return $cache[$class] = $metadata;
+        }
+
+        if (isset($cache[$class])) {
+            return $cache[$class];
+        }
+
+        if (count($cache) >= 1024) {
+            $cache = [];
+        }
+
+        $reflection = new ReflectionClass($class);
+
+        return $cache[$class] = [
+            'reflection' => $reflection,
+            'defaults' => $reflection->getDefaultProperties(),
+            'attributes' => [],
+        ];
     }
 
     /**

@@ -50,6 +50,13 @@ class Markdown
     protected static $extensions = [];
 
     /**
+     * The cached Markdown converters, keyed by configuration and extensions.
+     *
+     * @var array<string, \League\CommonMark\MarkdownConverter>
+     */
+    protected static $converters = [];
+
+    /**
      * Create a new Markdown renderer instance.
      *
      * @param  \Illuminate\Contracts\View\Factory  $view
@@ -191,6 +198,60 @@ class Markdown
      */
     public static function converter(array $config = [])
     {
+        // Building a CommonMark environment registers dozens of parsers and renderers, so
+        // converters are reused for identical scalar configuration and extension lists.
+        // The environment is immutable once used, and per-document state is reset by
+        // CommonMark itself on every conversion, so sharing a converter is safe.
+        $cacheKey = static::converterCacheKey($config);
+
+        if ($cacheKey !== null && isset(static::$converters[$cacheKey])) {
+            return static::$converters[$cacheKey];
+        }
+
+        $converter = static::createConverter($config);
+
+        if ($cacheKey !== null) {
+            if (count(static::$converters) >= 16) {
+                static::$converters = [];
+            }
+
+            static::$converters[$cacheKey] = $converter;
+        }
+
+        return $converter;
+    }
+
+    /**
+     * Get the converter cache key for the given configuration, or null if it is not cacheable.
+     *
+     * @param  array<string, mixed>  $config
+     * @return string|null
+     */
+    protected static function converterCacheKey(array $config)
+    {
+        $scalar = true;
+
+        array_walk_recursive($config, function ($value) use (&$scalar) {
+            if (! is_null($value) && ! is_scalar($value)) {
+                $scalar = false;
+            }
+        });
+
+        if (! $scalar) {
+            return null;
+        }
+
+        return serialize([static::class, $config, static::$extensions]);
+    }
+
+    /**
+     * Create a new Markdown converter instance.
+     *
+     * @param  array<string, mixed>  $config
+     * @return \League\CommonMark\MarkdownConverter
+     */
+    protected static function createConverter(array $config)
+    {
         $environment = new Environment(array_merge([
             'allow_unsafe_links' => false,
         ], $config));
@@ -303,5 +364,6 @@ class Markdown
     {
         static::$withSecuredEncoding = false;
         static::$extensions = [];
+        static::$converters = [];
     }
 }

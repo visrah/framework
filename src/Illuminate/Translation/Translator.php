@@ -21,9 +21,17 @@ use function is_null;
 use function is_object;
 use function is_string;
 use function sprintf;
+use function str_contains;
 
 class Translator extends NamespacedItemResolver implements TranslatorContract
 {
+    /**
+     * The maximum number of parsed keys to cache before the cache is reset.
+     *
+     * @var int
+     */
+    public const MAX_PARSED_KEYS = 1024;
+
     use Macroable, ReflectsClosures;
 
     /**
@@ -171,12 +179,12 @@ class Translator extends NamespacedItemResolver implements TranslatorContract
         if (! isset($line)) {
             [$namespace, $group, $item] = $this->parseKey($key);
 
-            if ($this::class === self::class && $replace === [] && is_string($item) &&
+            if ($this::class === self::class && is_string($item) &&
                 (! $fallback || ($locale && ! $this->determineLocalesUsing))) {
                 $groupLines = $this->loaded[$namespace][$group][$locale] ?? null;
 
                 if (is_array($groupLines) && is_string($groupLines[$item] ?? null)) {
-                    return $groupLines[$item];
+                    return $replace === [] ? $groupLines[$item] : $this->makeReplacements($groupLines[$item], $replace);
                 }
             }
 
@@ -328,7 +336,7 @@ class Translator extends NamespacedItemResolver implements TranslatorContract
             return $line;
         }
 
-        $shouldReplace = [];
+        $shouldReplace = $pending = [];
 
         foreach ($replace as $key => $value) {
             if ($value instanceof Closure) {
@@ -347,9 +355,24 @@ class Translator extends NamespacedItemResolver implements TranslatorContract
                     : enum_value($value);
             }
 
-            $shouldReplace[':'.Str::ucfirst($key)] = Str::ucfirst($value ?? '');
-            $shouldReplace[':'.Str::upper($key)] = Str::upper($value ?? '');
-            $shouldReplace[':'.$key] = $value;
+            $pending[] = [$key, $value];
+        }
+
+        // strtr() only matches keys that literally occur in the subject, so placeholders
+        // that are absent can be skipped without changing the result. The checks run
+        // after every closure replacement so that their output is still considered.
+        if ($pending !== [] && str_contains($line, ':')) {
+            foreach ($pending as [$key, $value]) {
+                if (str_contains($line, $placeholder = ':'.Str::ucfirst($key))) {
+                    $shouldReplace[$placeholder] = Str::ucfirst($value ?? '');
+                }
+
+                if (str_contains($line, $placeholder = ':'.Str::upper($key))) {
+                    $shouldReplace[$placeholder] = Str::upper($value ?? '');
+                }
+
+                $shouldReplace[':'.$key] = $value;
+            }
         }
 
         return strtr($line, $shouldReplace);
@@ -489,6 +512,12 @@ class Translator extends NamespacedItemResolver implements TranslatorContract
      */
     public function parseKey($key)
     {
+        // Keys such as "validation.custom.items.123.name.required" are unbounded in
+        // long-running processes, so reset the parsed key cache once it is full.
+        if (! isset($this->parsed[$key]) && count($this->parsed) >= static::MAX_PARSED_KEYS) {
+            $this->parsed = [];
+        }
+
         $segments = parent::parseKey($key);
 
         $segments[0] ??= '*';

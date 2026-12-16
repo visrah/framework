@@ -433,9 +433,14 @@ class ValidationRuleParser
             $parsed = static::parseStringRule($rule);
             $parsed[0] = static::normalizeRule($parsed[0]);
 
-            if (strlen($rule) <= 128 &&
-                count(self::$parsedStringRuleCache) < 512 &&
-                ! preg_match('/[^\x20-\x7E]/', $rule)) {
+            if (strlen($rule) <= 128 && ! preg_match('/[^\x20-\x7E]/', $rule)) {
+                // Reset rather than stop caching once full, so long-running workers that
+                // see many distinct rules (e.g. "in:" lists built per request) keep
+                // benefiting from the cache instead of silently bypassing it forever.
+                if (count(self::$parsedStringRuleCache) >= 512) {
+                    self::$parsedStringRuleCache = [];
+                }
+
                 self::$parsedStringRuleCache[$rule] = $parsed;
             }
 
