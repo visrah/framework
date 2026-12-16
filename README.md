@@ -70,6 +70,17 @@ These figures compare FastLara with Laravel 13.47.0 on the same machine, the sam
 | Web page, file sessions | 1,217 µs | 328 µs | 3.7x |
 | 404 | 246 µs | 87 µs | 2.8x |
 
+The same scenarios against a real MySQL 8.0 server on the loopback interface show a smaller but still clear gap. These figures are PHP CPU time per request, which leaves out time spent waiting for the database. Median of three runs, 1,500 requests each.
+
+| Request | Laravel 13.47 | FastLara | FastLara with `FASTLARA_PREPARED_READS=1` |
+| --- | ---: | ---: | ---: |
+| One raw query, JSON | 541 µs | 211 µs | 233 µs |
+| `find()` and a JSON resource | 897 µs | 467 µs | 413 µs |
+| 50 rows with eager loading and resources | 4,818 µs | 1,425 µs | 1,419 µs |
+| Validated POST and insert | 1,321 µs | 829 µs | 852 µs |
+
+Prepared reads help `find()` by about 12 percent on MySQL and make no measurable difference elsewhere, and the raw query is slightly slower with them, so they stay off by default. Because every query also waits on the network and on MySQL, the wall-clock gain per request is smaller than these CPU figures suggest.
+
 On a single CPU, 3,000 requests per second leaves about 330 µs for the whole request, including the web server and the database. Of the routes above, plain JSON, a single raw query, `find()` with a resource and a validated POST fit inside that in PHP alone. A page that loads 50 rows with eager loading does not, at roughly 900 requests per second per core. Your own code, the database and the web server come on top of these figures.
 
 The web page figure depends on the disk. FastLara rewrites session and file cache entries in place under a lock, which is about 180 µs faster per write than Laravel's rewrite on ext4. Cookie, array or Redis sessions do not need that change.
