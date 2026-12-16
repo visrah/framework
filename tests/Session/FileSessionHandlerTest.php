@@ -116,6 +116,47 @@ class FileSessionHandlerTest extends TestCase
         $this->assertTrue($result);
     }
 
+    public function test_write_overwrites_session_files_in_place_with_the_stock_filesystem()
+    {
+        $directory = sys_get_temp_dir().'/laravel-file-session-'.uniqid();
+        mkdir($directory);
+
+        try {
+            $handler = new FileSessionHandler(new Filesystem, $directory, 30);
+
+            $this->assertTrue($handler->write('abc', str_repeat('x', 500)));
+            $this->assertTrue($handler->write('abc', 'short'));
+
+            clearstatcache();
+            $this->assertSame(5, filesize($directory.'/abc'));
+            $this->assertSame('short', $handler->read('abc'));
+        } finally {
+            (new Filesystem)->deleteDirectory($directory);
+        }
+    }
+
+    public function test_update_timestamp_touches_existing_session_files_only()
+    {
+        $directory = sys_get_temp_dir().'/laravel-file-session-'.uniqid();
+        mkdir($directory);
+
+        try {
+            $handler = new FileSessionHandler(new Filesystem, $directory, 30);
+            $handler->write('abc', 'data');
+            touch($directory.'/abc', time() - 3600);
+
+            $this->assertTrue($handler->updateTimestamp('abc', 'data'));
+            clearstatcache();
+            $this->assertGreaterThan(time() - 60, filemtime($directory.'/abc'));
+            $this->assertSame('data', file_get_contents($directory.'/abc'));
+
+            $this->assertFalse($handler->updateTimestamp('missing', 'data'));
+            $this->assertFileDoesNotExist($directory.'/missing');
+        } finally {
+            (new Filesystem)->deleteDirectory($directory);
+        }
+    }
+
     public function test_destroy_deletes_session_file()
     {
         $sessionId = 'session_id';

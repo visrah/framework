@@ -5,6 +5,7 @@ namespace Illuminate\Cache;
 use Closure;
 use Illuminate\Contracts\Cache\Repository as Cache;
 use Illuminate\Redis\Connections\PhpRedisConnection;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
 use Illuminate\Support\InteractsWithTime;
 use Illuminate\Support\Traits\Macroable;
@@ -12,11 +13,15 @@ use Illuminate\Support\Traits\Macroable;
 use function Illuminate\Support\enum_value;
 use function is_array;
 use function is_callable;
+use function is_int;
 use function is_null;
 
 class RateLimiter
 {
-    use InteractsWithTime, Macroable;
+    use InteractsWithTime, Macroable {
+        InteractsWithTime::availableAt as availableAtUsingCarbon;
+        InteractsWithTime::currentTime as currentTimeUsingCarbon;
+    }
 
     /**
      * The cache store implementation.
@@ -161,6 +166,23 @@ class RateLimiter
     {
         $key = $this->cleanRateLimiterKey($key);
 
+        // On the stock Redis store, the timer, the counter and the increment take one round
+        // trip instead of three. The rare "counter lost its TTL" repair stays below in PHP.
+        if (is_int($decaySeconds) && $decaySeconds > 0 && is_int($amount) &&
+            $this->cache::class === Repository::class &&
+            ($store = $this->cache->getStore())::class === RedisStore::class &&
+            ! is_null($result = $store->incrementRateLimiter($key, $this->availableAt($decaySeconds), $decaySeconds, $amount))) {
+            [$hits, $added] = $result;
+
+            if (! $added && $hits == $amount) {
+                $this->withoutSerializationOrCompression(
+                    fn () => $this->cache->put($key, $amount, $decaySeconds)
+                );
+            }
+
+            return $hits;
+        }
+
         $this->cache->add(
             $key.':timer', $this->availableAt($decaySeconds), $decaySeconds
         );
@@ -273,6 +295,31 @@ class RateLimiter
         $key = $this->cleanRateLimiterKey($key);
 
         return max(0, $this->cache->get($key.':timer') - $this->currentTime());
+    }
+
+    /**
+     * Get the "available at" UNIX timestamp.
+     *
+     * Plain second offsets skip building a Carbon instance unless a test time is set.
+     *
+     * @param  \DateTimeInterface|\DateInterval|int  $delay
+     * @return int
+     */
+    protected function availableAt($delay = 0)
+    {
+        return is_int($delay) && ! Carbon::hasTestNow()
+            ? (int) microtime(true) + $delay
+            : $this->availableAtUsingCarbon($delay);
+    }
+
+    /**
+     * Get the current system time as a UNIX timestamp.
+     *
+     * @return int
+     */
+    protected function currentTime()
+    {
+        return Carbon::hasTestNow() ? $this->currentTimeUsingCarbon() : (int) microtime(true);
     }
 
     /**

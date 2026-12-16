@@ -61,6 +61,41 @@ class FilesystemTest extends TestCase
         $this->assertStringEqualsFile(self::$tempDir.'/file.txt', 'Hello World');
     }
 
+    public function testPutInPlaceCreatesAndOverwritesFiles()
+    {
+        $files = new Filesystem;
+        $path = self::$tempDir.'/in-place.txt';
+
+        $this->assertSame(11, $files->putInPlace($path, 'Hello World'));
+        $this->assertStringEqualsFile($path, 'Hello World');
+        $this->assertSame(decoct(0666 & ~umask()), decoct(fileperms($path) & 0777));
+
+        $this->assertSame(3, $files->putInPlace($path, 'Bye'));
+        clearstatcache(true, $path);
+        $this->assertSame(3, filesize($path));
+        $this->assertStringEqualsFile($path, 'Bye');
+
+        $this->assertSame(16, $files->putInPlace($path, 'Longer than that'));
+        $this->assertStringEqualsFile($path, 'Longer than that');
+
+        $this->assertSame(0, $files->putInPlace($path, ''));
+        $this->assertStringEqualsFile($path, '');
+    }
+
+    public function testPutInPlaceKeepsTheExistingInode()
+    {
+        $files = new Filesystem;
+        $path = self::$tempDir.'/in-place-inode.txt';
+        $files->put($path, str_repeat('a', 100));
+        $inode = fileinode($path);
+
+        $files->putInPlace($path, 'b');
+
+        clearstatcache(true, $path);
+        $this->assertSame($inode, fileinode($path));
+        $this->assertSame('b', $files->sharedGet($path));
+    }
+
     public function testLines()
     {
         $path = self::$tempDir.'/file.txt';

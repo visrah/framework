@@ -228,6 +228,43 @@ class Filesystem
     }
 
     /**
+     * Overwrite the contents of a file in place while holding an exclusive lock.
+     *
+     * The file is not truncated to zero before writing: the new contents are written
+     * over the old ones and the file is then cut to the new length. On ext4 this avoids
+     * the forced writeback that a truncate to zero triggers. Readers must take a shared
+     * lock (see sharedGet), otherwise they may see new and old bytes mixed together.
+     *
+     * @param  string  $path
+     * @param  string  $contents
+     * @return int|false
+     */
+    public function putInPlace($path, $contents)
+    {
+        $handle = fopen($path, 'cb');
+
+        if ($handle === false) {
+            return false;
+        }
+
+        try {
+            if (! flock($handle, LOCK_EX)) {
+                return false;
+            }
+
+            $written = fwrite($handle, $contents);
+
+            if ($written === false || ! ftruncate($handle, $written)) {
+                return false;
+            }
+
+            return $written === strlen($contents) ? $written : false;
+        } finally {
+            fclose($handle);
+        }
+    }
+
+    /**
      * Write the contents of a file, replacing it atomically if it already exists.
      *
      * @param  string  $path

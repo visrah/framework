@@ -38,6 +38,20 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Lazy Session Writes
+    |--------------------------------------------------------------------------
+    |
+    | When enabled, a request that leaves the session data unchanged only
+    | refreshes the session's lifetime instead of writing the payload again.
+    | This currently applies to the file session driver. If two requests
+    | change the same session at once, the last write wins either way.
+    |
+    */
+
+    'lazy_write' => env('SESSION_LAZY_WRITE', false),
+
+    /*
+    |--------------------------------------------------------------------------
     | Session Encryption
     |--------------------------------------------------------------------------
     |

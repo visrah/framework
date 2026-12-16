@@ -16,6 +16,7 @@ use Illuminate\Support\Uri;
 use Illuminate\Support\ViewErrorBag;
 use RuntimeException;
 use SessionHandlerInterface;
+use SessionUpdateTimestampHandlerInterface;
 use stdClass;
 use UnitEnum;
 
@@ -81,6 +82,20 @@ class Store implements Session
     protected $started = false;
 
     /**
+     * Indicates if unchanged session data should only have its expiration refreshed.
+     *
+     * @var bool
+     */
+    protected $lazyWrite = false;
+
+    /**
+     * The serialized session data as read from the handler, and the ID it was read for.
+     *
+     * @var array{0: string, 1: string}|null
+     */
+    protected $loadedPayload;
+
+    /**
      * Create a new session instance.
      *
      * @param  string  $name
@@ -130,14 +145,20 @@ class Store implements Session
      */
     protected function readFromHandler()
     {
+        $this->loadedPayload = null;
+
         if ($data = $this->handler->read($this->getId())) {
+            $payload = $this->prepareForUnserialize($data);
+
             if ($this->serialization === 'json') {
-                $data = json_decode($this->prepareForUnserialize($data), true);
+                $data = json_decode($payload, true);
             } else {
-                $data = @unserialize($this->prepareForUnserialize($data));
+                $data = @unserialize($payload);
             }
 
             if ($data !== false && is_array($data)) {
+                $this->loadedPayload = [$payload, $this->getId()];
+
                 return $data;
             }
         }
@@ -189,11 +210,45 @@ class Store implements Session
 
         $this->prepareErrorBagForSerialization();
 
-        $this->handler->write($this->getId(), $this->prepareForStorage(
-            $this->serialization === 'json' ? json_encode($this->attributes, JSON_INVALID_UTF8_SUBSTITUTE) : serialize($this->attributes)
-        ));
+        $payload = $this->serialization === 'json' ? json_encode($this->attributes, JSON_INVALID_UTF8_SUBSTITUTE) : serialize($this->attributes);
+
+        if (! $this->refreshUnchangedSession($payload)) {
+            $this->handler->write($this->getId(), $this->prepareForStorage($payload));
+        }
 
         $this->started = false;
+    }
+
+    /**
+     * Refresh the expiration of the session instead of writing it when its data did not change.
+     *
+     * Only applies when lazy writes are enabled, the session keeps the ID it was read with,
+     * and the handler can refresh a session without writing it.
+     *
+     * @param  string  $payload
+     * @return bool
+     */
+    protected function refreshUnchangedSession($payload)
+    {
+        return $this->lazyWrite &&
+            $this->loadedPayload !== null &&
+            $this->loadedPayload[0] === $payload &&
+            $this->loadedPayload[1] === $this->getId() &&
+            $this->handler instanceof SessionUpdateTimestampHandlerInterface &&
+            $this->handler->updateTimestamp($this->getId(), $this->prepareForStorage($payload));
+    }
+
+    /**
+     * Set whether unchanged session data should only have its expiration refreshed.
+     *
+     * @param  bool  $lazyWrite
+     * @return $this
+     */
+    public function setLazyWrite($lazyWrite = true)
+    {
+        $this->lazyWrite = (bool) $lazyWrite;
+
+        return $this;
     }
 
     /**

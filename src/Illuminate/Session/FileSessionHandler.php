@@ -6,9 +6,10 @@ use Illuminate\Filesystem\Filesystem;
 use Illuminate\Support\Carbon;
 use RuntimeException;
 use SessionHandlerInterface;
+use SessionUpdateTimestampHandlerInterface;
 use Symfony\Component\Finder\Finder;
 
-class FileSessionHandler implements SessionHandlerInterface
+class FileSessionHandler implements SessionHandlerInterface, SessionUpdateTimestampHandlerInterface
 {
     /**
      * The filesystem instance.
@@ -94,9 +95,29 @@ class FileSessionHandler implements SessionHandlerInterface
      */
     public function write($sessionId, $data): bool
     {
-        $this->files->put($this->path.'/'.$sessionId, $data, true);
+        // Readers take a shared lock, so the stock filesystem may overwrite in place.
+        // Subclasses (and test doubles) keep receiving the regular locked put call.
+        if ($this->files::class === Filesystem::class) {
+            $this->files->putInPlace($this->path.'/'.$sessionId, $data);
+        } else {
+            $this->files->put($this->path.'/'.$sessionId, $data, true);
+        }
 
         return true;
+    }
+
+    /**
+     * Refresh the session's modification time without rewriting its unchanged data.
+     *
+     * {@inheritdoc}
+     */
+    public function updateTimestamp($sessionId, $data): bool
+    {
+        $path = $this->path.'/'.$sessionId;
+
+        clearstatcache(true, $path);
+
+        return $this->files->isFile($path) && touch($path);
     }
 
     /**

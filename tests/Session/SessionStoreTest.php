@@ -14,6 +14,7 @@ use JMac\Testing\Integrations\PHPUnit\VerifiesDoubles;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
 use SessionHandlerInterface;
+use SessionUpdateTimestampHandlerInterface;
 use Symfony\Component\HttpFoundation\Request;
 
 use function count;
@@ -853,6 +854,88 @@ class SessionStoreTest extends TestCase
         $this->assertSame('macroable', $this->getSession()->foo());
     }
 
+    public function testLazyWriteRefreshesUnchangedSessionsInsteadOfWritingThem()
+    {
+        $handler = new LazyWriteRecordingHandler;
+        $handler->data[$this->getSessionId()] = serialize(['_token' => str_repeat('t', 40), 'foo' => 'bar', '_flash' => ['new' => [], 'old' => []]]);
+
+        $session = (new Store($this->getSessionName(), $handler, $this->getSessionId()))->setLazyWrite();
+        $session->start();
+        $session->save();
+
+        $this->assertSame([], $handler->writes);
+        $this->assertSame([$this->getSessionId()], $handler->touches);
+    }
+
+    public function testLazyWriteStillWritesChangedSessions()
+    {
+        $handler = new LazyWriteRecordingHandler;
+        $handler->data[$this->getSessionId()] = serialize(['_token' => str_repeat('t', 40), 'foo' => 'bar', '_flash' => ['new' => [], 'old' => []]]);
+
+        $session = (new Store($this->getSessionName(), $handler, $this->getSessionId()))->setLazyWrite();
+        $session->start();
+        $session->put('foo', 'baz');
+        $session->save();
+
+        $this->assertSame([$this->getSessionId()], $handler->writes);
+        $this->assertSame([], $handler->touches);
+        $this->assertSame('baz', unserialize($handler->data[$this->getSessionId()])['foo']);
+    }
+
+    public function testLazyWriteIsDisabledByDefault()
+    {
+        $handler = new LazyWriteRecordingHandler;
+        $handler->data[$this->getSessionId()] = serialize(['_token' => str_repeat('t', 40), '_flash' => ['new' => [], 'old' => []]]);
+
+        $session = new Store($this->getSessionName(), $handler, $this->getSessionId());
+        $session->start();
+        $session->save();
+
+        $this->assertSame([$this->getSessionId()], $handler->writes);
+        $this->assertSame([], $handler->touches);
+    }
+
+    public function testLazyWriteWritesWhenTheTimestampCannotBeRefreshed()
+    {
+        $handler = new LazyWriteRecordingHandler;
+        $handler->data[$this->getSessionId()] = serialize(['_token' => str_repeat('t', 40), '_flash' => ['new' => [], 'old' => []]]);
+        $handler->touchResult = false;
+
+        $session = (new Store($this->getSessionName(), $handler, $this->getSessionId()))->setLazyWrite();
+        $session->start();
+        $session->save();
+
+        $this->assertSame([$this->getSessionId()], $handler->touches);
+        $this->assertSame([$this->getSessionId()], $handler->writes);
+    }
+
+    public function testLazyWriteWritesSessionsThatChangedTheirId()
+    {
+        $handler = new LazyWriteRecordingHandler;
+        $handler->data[$this->getSessionId()] = serialize(['_token' => str_repeat('t', 40), '_flash' => ['new' => [], 'old' => []]]);
+
+        $session = (new Store($this->getSessionName(), $handler, $this->getSessionId()))->setLazyWrite();
+        $session->start();
+        $session->migrate();
+        $session->save();
+
+        $this->assertSame([$session->getId()], $handler->writes);
+        $this->assertNotSame($this->getSessionId(), $session->getId());
+        $this->assertSame([], $handler->touches);
+    }
+
+    public function testLazyWriteNeedsAHandlerThatCanRefreshTimestamps()
+    {
+        $handler = new ArraySessionHandler(10);
+        $handler->write($this->getSessionId(), serialize(['_token' => str_repeat('t', 40), 'foo' => 'bar', '_flash' => ['new' => [], 'old' => []]]));
+
+        $session = (new Store($this->getSessionName(), $handler, $this->getSessionId()))->setLazyWrite();
+        $session->start();
+        $session->save();
+
+        $this->assertSame('bar', unserialize($handler->read($this->getSessionId()))['foo']);
+    }
+
     public function getSession($serialization = 'php')
     {
         $reflection = new ReflectionClass(Store::class);
@@ -878,6 +961,64 @@ class SessionStoreTest extends TestCase
     public function getSessionName()
     {
         return 'name';
+    }
+}
+
+class LazyWriteRecordingHandler implements SessionHandlerInterface, SessionUpdateTimestampHandlerInterface
+{
+    public array $data = [];
+
+    public array $writes = [];
+
+    public array $touches = [];
+
+    public bool $touchResult = true;
+
+    public function open($path, $name): bool
+    {
+        return true;
+    }
+
+    public function close(): bool
+    {
+        return true;
+    }
+
+    public function read($id): string|false
+    {
+        return $this->data[$id] ?? '';
+    }
+
+    public function write($id, $data): bool
+    {
+        $this->writes[] = $id;
+        $this->data[$id] = $data;
+
+        return true;
+    }
+
+    public function destroy($id): bool
+    {
+        unset($this->data[$id]);
+
+        return true;
+    }
+
+    public function gc($lifetime): int|false
+    {
+        return 0;
+    }
+
+    public function validateId($id): bool
+    {
+        return isset($this->data[$id]);
+    }
+
+    public function updateTimestamp($id, $data): bool
+    {
+        $this->touches[] = $id;
+
+        return $this->touchResult;
     }
 }
 

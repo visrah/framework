@@ -12,6 +12,7 @@ use Illuminate\Redis\Connections\PredisConnection;
 use Illuminate\Support\LazyCollection;
 use Illuminate\Support\Str;
 use Predis\Response\ErrorInterface;
+use Predis\Response\ServerException;
 use RuntimeException;
 
 use function count;
@@ -308,6 +309,73 @@ class RedisStore extends TaggableStore implements CanFlushLocks, LockProvider
         return (bool) $connection->eval(
             LuaScripts::add(), 1, $this->prefix.$key, $this->pack($value, $connection), (int) max(1, $seconds)
         );
+    }
+
+    /**
+     * Start a rate limiter's timer and increment its counter in a single round trip.
+     *
+     * Does what RateLimiter::increment() does through the generic cache calls: add
+     * "{key}:timer" holding $availableAt, add "{key}" holding 0, then increment "{key}".
+     * Returns the hit count and whether the counter was added, or null when this
+     * connection cannot run the script (cluster connections, unexpected replies).
+     *
+     * @param  string  $key
+     * @param  int  $availableAt
+     * @param  int  $seconds
+     * @param  int  $amount
+     * @return array{0: int, 1: bool}|null
+     */
+    public function incrementRateLimiter($key, $availableAt, $seconds, $amount)
+    {
+        $connection = $this->connection();
+
+        if ($connection instanceof PhpRedisClusterConnection || $connection instanceof PredisClusterConnection) {
+            return null;
+        }
+
+        $arguments = [
+            $this->prefix.$key, $this->prefix.$key.':timer',
+            $this->pack($availableAt, $connection), (int) max(1, $seconds), $amount,
+        ];
+
+        $script = <<<'LUA'
+if redis.call('exists',KEYS[2])<1 then redis.call('setex',KEYS[2],ARGV[2],ARGV[1]) end
+local added = 0
+if redis.call('exists',KEYS[1])<1 then redis.call('setex',KEYS[1],ARGV[2],0) added = 1 end
+return {redis.call('incrby',KEYS[1],ARGV[3]),added}
+LUA;
+
+        if ($connection instanceof PhpRedisConnection) {
+            // EVALSHA saves sending the script on every hit. PhpRedis answers false when the
+            // server does not know the script yet (or the script failed), so we fall back.
+            $result = $connection->command('evalsha', [sha1($script), $arguments, 2]);
+
+            if ($result === false) {
+                $connection->client()->clearLastError();
+
+                $result = $connection->command('eval', [$script, $arguments, 2]);
+            }
+        } elseif ($connection instanceof PredisConnection) {
+            try {
+                $result = $connection->command('evalsha', [sha1($script), 2, ...$arguments]);
+            } catch (ServerException $e) {
+                if ($e->getErrorType() !== 'NOSCRIPT') {
+                    throw $e;
+                }
+
+                $result = null;
+            }
+
+            if ($result === null || $result instanceof ErrorInterface) {
+                $result = $connection->command('eval', [$script, 2, ...$arguments]);
+            }
+        } else {
+            return null;
+        }
+
+        return is_array($result) && count($result) === 2
+            ? [(int) $result[0], (bool) $result[1]]
+            : null;
     }
 
     /**

@@ -95,9 +95,13 @@ class FileStore implements CanFlushLocks, LockProvider, Store
     {
         $this->ensureCacheDirectoryExists($path = $this->path($key));
 
-        $result = $this->files->put(
-            $path, str_pad((string) $this->expiration($seconds), 10, '0', STR_PAD_LEFT).serialize($value), true
-        );
+        $contents = str_pad((string) $this->expiration($seconds), 10, '0', STR_PAD_LEFT).serialize($value);
+
+        // Every reader of a cache file takes a shared lock, so the stock filesystem may
+        // overwrite it in place (much cheaper on ext4 than truncating it to zero first).
+        $result = $this->files::class === Filesystem::class
+            ? $this->files->putInPlace($path, $contents)
+            : $this->files->put($path, $contents, true);
 
         if ($result !== false && $result > 0) {
             $this->ensurePermissionsAreCorrect($path);

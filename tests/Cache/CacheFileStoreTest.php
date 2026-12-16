@@ -506,6 +506,33 @@ class CacheFileStoreTest extends TestCase
         $this->assertFileDoesNotExist($flexiblePath);
     }
 
+    public function testPutOverwritesLongerEntriesInPlace()
+    {
+        Carbon::setTestNow(Carbon::createFromTimestamp(1700000000));
+
+        try {
+            $store = new FileStore(new Filesystem, self::$tempDir, 0640);
+            $key = Str::random();
+
+            $this->assertTrue($store->put($key, str_repeat('x', 4000), 60));
+            $inode = fileinode($store->path($key));
+
+            $this->assertTrue($store->put($key, 'short', 60));
+            $this->assertSame('short', $store->get($key));
+
+            clearstatcache();
+            $this->assertSame($inode, fileinode($store->path($key)));
+            $this->assertSame('1700000060s:5:"short";', file_get_contents($store->path($key)));
+            $this->assertSame('640', decoct(fileperms($store->path($key)) & 0777));
+
+            $this->assertSame(3, $store->increment($key.'-counter', 3));
+            $this->assertSame(13, $store->increment($key.'-counter', 10));
+            $this->assertSame(13, $store->get($key.'-counter'));
+        } finally {
+            Carbon::setTestNow();
+        }
+    }
+
     protected function mockFilesystem()
     {
         return $this->createMock(Filesystem::class);
