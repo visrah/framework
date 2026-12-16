@@ -101,7 +101,7 @@ Octane itself costs a lot per request here. The same application in a plain Fran
 | One raw query | 1,162 req/s | 1,821 req/s |
 | 50 rows with eager loading | 174 req/s | 513 req/s |
 
-The 21 minute mixed run in this mode served 1,462,465 requests at an average of 1,161 req/s with no errors, a 99th percentile of 45 ms and memory growing from 128 MB to 141 MB. So on one core a route that does no database work can pass 3,000 req/s with FastLara in a plain worker, and the mixed load with a database reached about 1,160 req/s. The mix is dominated by the 50-row list, so an application with lighter queries will land higher. Upstream was measured for 20 seconds per route only, not for the 21 minutes.
+The 21 minute mixed run in this mode served 1,462,465 requests at an average of 1,161 req/s with no errors, a 99th percentile of 45 ms and memory growing from 128 MB to 141 MB. So on one core a route that does no database work can pass 3,000 req/s with FastLara in a plain worker, and the mixed load with a database reached about 1,160 req/s. The mix is dominated by the 50-row list, so an application with lighter queries will land higher. Upstream ran the same 21 minute mix at 612 req/s (771,754 requests, no errors, 99th percentile 81 ms, memory flat at 139 MB), so FastLara served about 1.9 times as many requests.
 
 On a single CPU, 3,000 requests per second leaves about 330 µs for the whole request, including the web server and the database. Of the routes above, plain JSON, a single raw query, `find()` with a resource and a validated POST fit inside that in PHP alone. A page that loads 50 rows with eager loading does not, at roughly 900 requests per second per core. Your own code, the database and the web server come on top of these figures.
 
