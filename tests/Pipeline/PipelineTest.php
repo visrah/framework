@@ -2,12 +2,16 @@
 
 namespace Illuminate\Tests\Pipeline;
 
+use Closure;
 use Exception;
 use Illuminate\Container\Container;
 use Illuminate\Pipeline\Pipeline;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 use stdClass;
+use Throwable;
+
+use function is_string;
 
 class PipelineTest extends TestCase
 {
@@ -423,6 +427,152 @@ class PipelineTest extends TestCase
             throw $e;
         }
     }
+
+    public function testPipesRunInOrderAndUnwindInReverse()
+    {
+        $log = [];
+        $pipe = function ($name) use (&$log) {
+            return function ($piped, $next) use ($name, &$log) {
+                $log[] = "before {$name}";
+                $result = $next($piped.$name);
+                $log[] = "after {$name}";
+
+                return $result;
+            };
+        };
+
+        $result = (new Pipeline(new Container))
+            ->send('')
+            ->through([$pipe('a'), $pipe('b'), $pipe('c')])
+            ->then(function ($piped) use (&$log) {
+                $log[] = 'destination';
+
+                return $piped;
+            });
+
+        $this->assertSame('abc', $result);
+        $this->assertSame(['before a', 'before b', 'before c', 'destination', 'after c', 'after b', 'after a'], $log);
+    }
+
+    public function testPipesAfterAShortCircuitAreNeverResolved()
+    {
+        $container = new Container;
+        $resolved = false;
+        $container->bind('pipeline.unreached', function () use (&$resolved) {
+            $resolved = true;
+
+            return new PipelineTestPipeTwo;
+        });
+
+        $result = (new Pipeline($container))
+            ->send('foo')
+            ->through([fn ($piped, $next) => 'stopped', 'pipeline.unreached'])
+            ->thenReturn();
+
+        $this->assertSame('stopped', $result);
+        $this->assertFalse($resolved);
+    }
+
+    public function testNextCanBeInvokedMoreThanOnceAndAfterThePipelineReturned()
+    {
+        $kept = null;
+
+        $result = (new Pipeline(new Container))
+            ->send('x')
+            ->through([
+                function ($piped, $next) use (&$kept) {
+                    $kept = $next;
+
+                    return $next($piped.'1').'|'.$next($piped.'2');
+                },
+                fn ($piped, $next) => $next($piped.'!'),
+            ])
+            ->thenReturn();
+
+        $this->assertSame('x1!|x2!', $result);
+        $this->assertInstanceOf(Closure::class, $kept);
+        $this->assertSame('later!', $kept('later'));
+    }
+
+    public function testExceptionFromALaterPipeCanBeCaughtByAnEarlierPipe()
+    {
+        $result = (new Pipeline(new Container))
+            ->send('foo')
+            ->through([
+                function ($piped, $next) {
+                    try {
+                        return $next($piped);
+                    } catch (RuntimeException $e) {
+                        return 'caught '.$e->getMessage();
+                    }
+                },
+                function () {
+                    throw new RuntimeException('from pipe');
+                },
+            ])
+            ->thenReturn();
+
+        $this->assertSame('caught from pipe', $result);
+    }
+
+    public function testSubclassHooksAreAppliedToEveryPipeAndTheDestination()
+    {
+        $pipeline = new PipelineTestHookedPipeline(new Container);
+
+        $result = $pipeline
+            ->send(1)
+            ->through([
+                new PipelineTestIncrementPipe,
+                PipelineTestIncrementPipe::class,
+                function () {
+                    throw new RuntimeException('handled');
+                },
+            ])
+            ->thenReturn();
+
+        $this->assertSame('handled!!', $result);
+        $this->assertSame(2, $pipeline->carried);
+
+        $this->assertSame('destination', (new PipelineTestHookedPipeline(new Container))->send(1)->through([])->then(function () {
+            throw new RuntimeException('destination');
+        }));
+    }
+
+    public function testSubclassOverridingCarryStillBuildsEverySlice()
+    {
+        $pipeline = new PipelineTestCustomCarryPipeline(new Container);
+
+        $result = $pipeline
+            ->send('foo')
+            ->through([PipelineTestPipeTwo::class, fn ($piped, $next) => $next($piped)])
+            ->thenReturn();
+
+        $this->assertSame('foo', $result);
+        $this->assertSame(2, $pipeline->slices);
+        $this->assertSame(1, $pipeline->destinations);
+
+        unset($_SERVER['__test.pipe.one']);
+    }
+
+    public function testChangingPipesWhileAPipelineRunsDoesNotAffectTheRunningPipeline()
+    {
+        $pipeline = new Pipeline(new Container);
+
+        $result = $pipeline
+            ->send('a')
+            ->through([
+                function ($piped, $next) use ($pipeline) {
+                    $pipeline->through([fn ($piped, $next) => 'replaced']);
+
+                    return $next($piped.'b');
+                },
+                fn ($piped, $next) => $next($piped.'c'),
+            ])
+            ->thenReturn();
+
+        $this->assertSame('abc', $result);
+        $this->assertSame('replaced', $pipeline->send('a')->thenReturn());
+    }
 }
 
 class PipelineTestPipeOne
@@ -457,5 +607,55 @@ class PipelineTestParameterPipe
         $_SERVER['__test.pipe.parameters'] = [$parameter1, $parameter2];
 
         return $next($piped);
+    }
+}
+
+class PipelineTestIncrementPipe
+{
+    public function handle($piped, $next)
+    {
+        return $next($piped + 1);
+    }
+}
+
+class PipelineTestHookedPipeline extends Pipeline
+{
+    public $carried = 0;
+
+    protected function handleCarry($carry)
+    {
+        $this->carried++;
+
+        return is_string($carry) ? $carry.'!' : $carry;
+    }
+
+    protected function handleException($passable, Throwable $e)
+    {
+        return $e->getMessage();
+    }
+}
+
+class PipelineTestCustomCarryPipeline extends Pipeline
+{
+    public $slices = 0;
+
+    public $destinations = 0;
+
+    protected function carry()
+    {
+        $carry = parent::carry();
+
+        return function ($stack, $pipe) use ($carry) {
+            $this->slices++;
+
+            return $carry($stack, $pipe);
+        };
+    }
+
+    protected function prepareDestination(Closure $destination)
+    {
+        $this->destinations++;
+
+        return parent::prepareDestination($destination);
     }
 }

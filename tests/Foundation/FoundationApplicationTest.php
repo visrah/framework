@@ -728,6 +728,87 @@ class FoundationApplicationTest extends TestCase
         $this->assertTrue($app->isAlias(\Illuminate\Contracts\Auth\PasswordBroker::class));
         $this->assertSame('auth.password.broker', $app->getAlias(\Illuminate\Contracts\Auth\PasswordBroker::class));
     }
+
+    public function testUnrelatedContextualBindingKeepsSharedInstancesAndDeferredServicesWorking()
+    {
+        $app = new Application;
+        $app->setDeferredServices(['foo' => ApplicationDeferredServiceProviderStub::class]);
+        $app->when(ApplicationContextualConsumerStub::class)->needs('$value')->give('contextual');
+
+        $this->assertSame($app->make('events'), $app->make('events'));
+        $this->assertSame($app, $app->make(\Illuminate\Contracts\Container\Container::class));
+        $this->assertSame('foo', $app->make('foo'));
+        $this->assertSame('contextual', $app->make(ApplicationContextualConsumerStub::class)->value);
+    }
+
+    public function testContextualBindingReplacesSharedInstanceOnlyForItsConsumer()
+    {
+        $app = new Application;
+        $app->instance(ApplicationSharedDependencyStub::class, $shared = new ApplicationSharedDependencyStub);
+        $app->when(ApplicationContextualSampleConsumerStub::class)
+            ->needs(ApplicationSharedDependencyStub::class)
+            ->give(fn () => new ApplicationSharedDependencyStub);
+
+        $this->assertSame($shared, $app->make(ApplicationSharedDependencyStub::class));
+        $this->assertNotSame($shared, $app->make(ApplicationContextualSampleConsumerStub::class)->sample);
+        $this->assertSame($shared, $app->make(ApplicationSampleConsumerStub::class)->sample);
+        $this->assertSame($shared, $app->make(ApplicationSampleConsumerStub::class)->sample);
+    }
+
+    public function testApplicationSubclassWithoutContainerOverridesLoadsDeferredServices()
+    {
+        $app = new ApplicationPlainSubclassStub;
+        $app->setDeferredServices(['foo' => ApplicationDeferredServiceProviderStub::class]);
+
+        $this->assertSame(2, Application::detectStockResolutionMode(ApplicationPlainSubclassStub::class));
+        $this->assertSame(2, Application::detectStockResolutionMode(Application::class));
+        $this->assertSame('foo', $app->make('foo'));
+        $this->assertSame($app->make('events'), $app->make('events'));
+        $this->assertNotSame($app->make(ConcreteClass::class), $app->make(ConcreteClass::class));
+    }
+
+    public function testApplicationSubclassOverridingDeferredLookupIsConsulted()
+    {
+        $app = new ApplicationDeferredLookupSubclassStub;
+        $app->instance('shared', $shared = new stdClass);
+
+        $this->assertSame(0, Application::detectStockResolutionMode(ApplicationDeferredLookupSubclassStub::class));
+        $this->assertSame($shared, $app->make('shared'));
+        $this->assertSame($shared, $app->make('shared'));
+        $this->assertContains('shared', $app->lookups);
+    }
+
+    public function testProvidersRegisteredWhileBootingAreBooted()
+    {
+        $app = new Application;
+
+        $nested = new class($app) extends ServiceProvider
+        {
+            public static $booted = false;
+
+            public function boot()
+            {
+                static::$booted = true;
+            }
+        };
+
+        $app->register(new class($app, $nested) extends ServiceProvider
+        {
+            public function __construct($app, protected $nested)
+            {
+                parent::__construct($app);
+            }
+
+            public function boot()
+            {
+                $this->app->register($this->nested);
+            }
+        });
+
+        $app->boot();
+
+        $this->assertTrue($nested::$booted);
+    }
 }
 
 class ApplicationBasicServiceProviderStub extends ServiceProvider
@@ -881,4 +962,53 @@ enum ApplicationTestEnvironment: string
 enum ApplicationTestUnitEnvironment
 {
     case staging;
+}
+
+class ApplicationContextualConsumerStub
+{
+    public function __construct(public $value = 'default')
+    {
+        //
+    }
+}
+
+class ApplicationSharedDependencyStub
+{
+    //
+}
+
+class ApplicationSampleConsumerStub
+{
+    public function __construct(public ApplicationSharedDependencyStub $sample)
+    {
+        //
+    }
+}
+
+class ApplicationContextualSampleConsumerStub
+{
+    public function __construct(public ApplicationSharedDependencyStub $sample)
+    {
+        //
+    }
+}
+
+class ApplicationPlainSubclassStub extends Application
+{
+    public function helper()
+    {
+        return 'helper';
+    }
+}
+
+class ApplicationDeferredLookupSubclassStub extends Application
+{
+    public $lookups = [];
+
+    public function isDeferredService($service)
+    {
+        $this->lookups[] = $service;
+
+        return parent::isDeferredService($service);
+    }
 }

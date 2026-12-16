@@ -81,6 +81,18 @@ class Dispatcher implements DispatcherContract
     private array $directListenerPlans = [];
 
     /**
+     * Whether this dispatcher's class keeps every stock dispatcher method.
+     */
+    private ?bool $stockDispatch = null;
+
+    /**
+     * Whether each dispatcher class keeps every stock dispatcher method.
+     *
+     * @var array<class-string, bool>
+     */
+    private static array $stockDispatchClasses = [];
+
+    /**
      * The wildcard listeners.
      *
      * @var array<string, \Closure|string>
@@ -186,6 +198,36 @@ class Dispatcher implements DispatcherContract
     }
 
     /**
+     * Remember whether this dispatcher's class keeps the stock methods.
+     */
+    private function detectStockDispatch(): bool
+    {
+        return $this->stockDispatch = self::$stockDispatchClasses[$this::class] ??= self::usesStockDispatch($this::class);
+    }
+
+    /**
+     * Determine whether a dispatcher class overrides none of the dispatcher's
+     * methods, so that dispatch shortcuts cannot bypass an override. The
+     * answer is reflected once per class.
+     *
+     * @param  class-string  $class
+     */
+    private static function usesStockDispatch(string $class): bool
+    {
+        if ($class === self::class) {
+            return true;
+        }
+
+        foreach ((new ReflectionClass($class))->getMethods() as $method) {
+            if ($method->class !== self::class && method_exists(self::class, $method->name)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
      * Determine if a given event has listeners.
      *
      * @param  string  $eventName
@@ -195,7 +237,7 @@ class Dispatcher implements DispatcherContract
     {
         return isset($this->listeners[$eventName]) ||
                isset($this->wildcards[$eventName]) ||
-               (($this->wildcards !== [] || $this::class !== self::class) && $this->hasWildcardListeners($eventName));
+               (($this->wildcards !== [] || ! ($this->stockDispatch ?? $this->detectStockDispatch())) && $this->hasWildcardListeners($eventName));
     }
 
     /**
@@ -205,7 +247,7 @@ class Dispatcher implements DispatcherContract
      */
     public function canSkipUnobservedEvent(string $event): bool
     {
-        return $this::class === self::class && ! $this->deferringEvents &&
+        return ($this->stockDispatch ?? $this->detectStockDispatch()) && ! $this->deferringEvents &&
             ! class_exists($event, false) && ! $this->hasListeners($event);
     }
 
@@ -217,7 +259,7 @@ class Dispatcher implements DispatcherContract
      */
     public function canSkipUnobservedObjectEvent(string $event): bool
     {
-        return $this::class === self::class && ! $this->deferringEvents && $this->wildcards === [] &&
+        return ($this->stockDispatch ?? $this->detectStockDispatch()) && ! $this->deferringEvents && $this->wildcards === [] &&
             ($this->directListenerPlans[$event] ?? null) === [];
     }
 
@@ -228,7 +270,7 @@ class Dispatcher implements DispatcherContract
      */
     public function canReuseUnobservedStatement(): bool
     {
-        return $this::class === self::class && ! $this->deferringEvents &&
+        return ($this->stockDispatch ?? $this->detectStockDispatch()) && ! $this->deferringEvents &&
             ! $this->hasListeners(\Illuminate\Database\Events\StatementPrepared::class);
     }
 
@@ -254,7 +296,7 @@ class Dispatcher implements DispatcherContract
             }
         }
 
-        if ($this::class === self::class) {
+        if ($this->stockDispatch ?? $this->detectStockDispatch()) {
             if (count($this->wildcardsCache) >= 1024) {
                 $this->wildcardsCache = [];
             }
@@ -357,7 +399,7 @@ class Dispatcher implements DispatcherContract
         // When the given "event" is actually an object, we will assume it is an event
         // object, and use the class as the event name and this event itself as the
         // payload to the handler, which makes object-based events quite simple.
-        if ($this::class === self::class) {
+        if ($this->stockDispatch ?? $this->detectStockDispatch()) {
             if (is_object($event)) {
                 $isEventObject = true;
                 $parsedEvent = $event::class;
@@ -432,7 +474,7 @@ class Dispatcher implements DispatcherContract
 
         // Ordinary and interface listeners can be invoked directly. Keep the
         // prepared-listener path for wildcard listeners and custom dispatchers.
-        $direct = $this::class === self::class && is_string($event) &&
+        $direct = ($this->stockDispatch ?? $this->detectStockDispatch()) && is_string($event) &&
             $this->wildcards === [];
 
         $listeners = $direct
@@ -491,11 +533,11 @@ class Dispatcher implements DispatcherContract
             }
         }
 
-        if (count($this->directListenerPlans) < 256) {
-            $this->directListenerPlans[$event] = $listeners;
+        if (count($this->directListenerPlans) >= 1024) {
+            $this->directListenerPlans = [];
         }
 
-        return $listeners;
+        return $this->directListenerPlans[$event] = $listeners;
     }
 
     /**
@@ -558,7 +600,7 @@ class Dispatcher implements DispatcherContract
      */
     public function getListeners($eventName)
     {
-        if ($this::class === self::class) {
+        if ($this->stockDispatch ?? $this->detectStockDispatch()) {
             if (! isset($this->listeners[$eventName])) {
                 $listeners = $this->wildcards === []
                     ? []
@@ -696,7 +738,7 @@ class Dispatcher implements DispatcherContract
     {
         static $signatures = [];
 
-        $signatureKey = $this::class === self::class
+        $signatureKey = ($this->stockDispatch ?? $this->detectStockDispatch())
             ? (is_string($listener)
                 ? $listener
                 : (is_array($listener) && count($listener) === 2 && is_string($listener[0]) && is_string($listener[1])
@@ -717,7 +759,11 @@ class Dispatcher implements DispatcherContract
 
             $queued = $this->handlerShouldBeQueued($class);
 
-            if ($signatureKey !== null && is_string($class) && class_exists($class, false) && count($signatures) < 1024) {
+            if ($signatureKey !== null && is_string($class) && class_exists($class, false)) {
+                if (count($signatures) >= 1024) {
+                    $signatures = [];
+                }
+
                 $signatures[$signatureKey] = [$class, $method, $queued];
             }
         }

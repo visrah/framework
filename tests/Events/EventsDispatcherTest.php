@@ -837,6 +837,72 @@ class EventsDispatcherTest extends TestCase
         $this->assertTrue($d->hasListeners('bar.baz'));
         $this->assertSame(['direct'], $d->dispatch('bar.baz'));
     }
+
+    public function testSubclassWithoutOverridesDispatchesLikeTheDispatcher()
+    {
+        $d = new EventsTestPlainSubclassDispatcher;
+
+        $this->assertSame([], $d->dispatch(new TestEvent));
+        $this->assertNull($d->until(new TestEvent));
+        $this->assertSame([], $d->dispatch('subclass.event', ['payload']));
+
+        $d->listen(TestEvent::class, fn ($event) => 'object');
+        $d->listen(SomeEventInterface::class, fn ($event) => 'interface');
+        $d->listen('subclass.event', fn ($payload) => $payload);
+
+        $this->assertSame(['object'], $d->dispatch(new TestEvent));
+        $this->assertSame(['interface'], $d->dispatch(new AnotherEvent));
+        $this->assertSame(['payload'], $d->dispatch('subclass.event', ['payload']));
+
+        $d->listen('subclass.*', fn ($name, $payload) => $name);
+
+        $this->assertSame(['payload', 'subclass.event'], $d->dispatch('subclass.event', ['payload']));
+        $this->assertTrue($d->hasListeners('subclass.other'));
+        $this->assertFalse($d->hasListeners('other.event'));
+    }
+
+    public function testSubclassOverridingListenerLookupIsConsultedOnEveryDispatch()
+    {
+        $d = new EventsTestListenerLookupDispatcher;
+
+        $this->assertSame(['looked up'], $d->dispatch(new TestEvent));
+        $this->assertSame(['looked up'], $d->dispatch(new TestEvent));
+        $this->assertSame(['looked up'], $d->dispatch('subclass.event'));
+        $this->assertSame([TestEvent::class, TestEvent::class, 'subclass.event'], $d->lookups);
+    }
+
+    public function testSubclassOverridingWildcardLookupIsConsultedByHasListeners()
+    {
+        $d = new EventsTestWildcardLookupDispatcher;
+
+        $this->assertTrue($d->hasListeners('anything'));
+        $this->assertTrue($d->hasListeners('anything'));
+    }
+
+    public function testListenerPlansSurviveMoreEventClassesThanTheCacheHolds()
+    {
+        $d = new Dispatcher;
+        $classes = [];
+
+        for ($i = 0; $i < 1100; $i++) {
+            $classes[] = $class = __NAMESPACE__."\\EventsTestOverflowEvent{$i}";
+
+            if (! class_exists($class, false)) {
+                eval('namespace '.__NAMESPACE__."; class EventsTestOverflowEvent{$i} implements SomeEventInterface {}");
+            }
+
+            $this->assertSame([], $d->dispatch(new $class));
+        }
+
+        $d->listen(SomeEventInterface::class, fn ($event) => $event::class);
+        $d->listen($classes[0], fn ($event) => 'first');
+
+        foreach ($classes as $class) {
+            $this->assertSame($class === $classes[0] ? ['first', $class] : [$class], $d->dispatch(new $class));
+        }
+
+        $this->assertSame(['first', $classes[0]], $d->dispatch(new $classes[0]));
+    }
 }
 
 class TestListenerLean
@@ -992,5 +1058,33 @@ class DispatchableNamedArgumentsEvent
         public string $first,
         public string $second,
     ) {
+    }
+}
+
+class EventsTestPlainSubclassDispatcher extends Dispatcher
+{
+    public function helper()
+    {
+        return 'helper';
+    }
+}
+
+class EventsTestListenerLookupDispatcher extends Dispatcher
+{
+    public $lookups = [];
+
+    public function getListeners($eventName)
+    {
+        $this->lookups[] = $eventName;
+
+        return [fn () => 'looked up'];
+    }
+}
+
+class EventsTestWildcardLookupDispatcher extends Dispatcher
+{
+    public function hasWildcardListeners($eventName)
+    {
+        return true;
     }
 }

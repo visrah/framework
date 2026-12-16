@@ -34,6 +34,7 @@ use function is_array;
 use function is_callable;
 use function is_int;
 use function is_null;
+use function is_object;
 use function is_string;
 use function strlen;
 
@@ -210,6 +211,44 @@ class Container implements ArrayAccess, ContainerContract
     private static int $nextResolutionCallbackRevision = 0;
 
     /**
+     * Whether this container's class keeps the stock resolution methods:
+     * 0 when a subclass overrides one, 1 for a container and 2 for an application.
+     *
+     * @internal
+     *
+     * @var int|null
+     */
+    protected $stockResolutionMode;
+
+    /**
+     * The stock resolution mode of each container class.
+     *
+     * @var array<class-string, int>
+     */
+    private static array $stockResolutionModes = [];
+
+    /**
+     * Compiled constructor plans, shared by every stock container.
+     *
+     * @var array<class-string, array|false>
+     */
+    private static array $constructorPlans = [];
+
+    /**
+     * The scope class of array callables given to call().
+     *
+     * @var array<string, string>
+     */
+    private static array $callableScopes = [];
+
+    /**
+     * Resolving and after resolving callbacks matched per abstract and object class.
+     *
+     * @var array<int, array<string, array{0: array, 1: array<int, string>}>>
+     */
+    private array $matchedResolutionCallbacks = [[], []];
+
+    /**
      * All of the after resolving attribute callbacks by class type.
      *
      * @var array[]
@@ -222,6 +261,47 @@ class Container implements ArrayAccess, ContainerContract
      * @var (callable(array<int, string>|string): (bool|string))|null
      */
     protected $environmentResolver = null;
+
+    /**
+     * Stock middleware whose constructors only assign their dependencies,
+     * with the type of each constructor parameter in declaration order.
+     *
+     * @var array<class-string, array<int, class-string>>
+     */
+    private const STOCK_MIDDLEWARE_DEPENDENCIES = [
+        \Illuminate\Foundation\Http\Middleware\PreventRequestsDuringMaintenance::class => [
+            \Illuminate\Contracts\Foundation\Application::class,
+        ],
+        \Illuminate\Routing\Middleware\SubstituteBindings::class => [
+            \Illuminate\Contracts\Routing\Registrar::class,
+        ],
+        \Illuminate\Http\Middleware\HandleCors::class => [
+            \Illuminate\Contracts\Container\Container::class,
+            \Fruitcake\Cors\CorsService::class,
+        ],
+        \Illuminate\Auth\Middleware\Authenticate::class => [
+            \Illuminate\Contracts\Auth\Factory::class,
+        ],
+        \Illuminate\Auth\Middleware\Authorize::class => [
+            \Illuminate\Contracts\Auth\Access\Gate::class,
+        ],
+        \Illuminate\Routing\Middleware\ThrottleRequests::class => [
+            \Illuminate\Cache\RateLimiter::class,
+        ],
+        \Illuminate\Routing\Middleware\ThrottleRequestsWithRedis::class => [
+            \Illuminate\Cache\RateLimiter::class,
+            \Illuminate\Contracts\Redis\Factory::class,
+        ],
+        \Illuminate\View\Middleware\ShareErrorsFromSession::class => [
+            \Illuminate\Contracts\View\Factory::class,
+        ],
+        \Illuminate\Cookie\Middleware\AddQueuedCookiesToResponse::class => [
+            \Illuminate\Contracts\Cookie\QueueingFactory::class,
+        ],
+        \Illuminate\Cookie\Middleware\EncryptCookies::class => [
+            \Illuminate\Contracts\Encryption\Encrypter::class,
+        ],
+    ];
 
     /**
      * Define a contextual binding.
@@ -288,6 +368,54 @@ class Container implements ArrayAccess, ContainerContract
     }
 
     /**
+     * Determine whether a container class keeps every stock container method,
+     * so that resolution shortcuts cannot bypass an override. The answer is
+     * reflected once per class.
+     *
+     * @internal
+     *
+     * @param  class-string  $class
+     * @return int 0 when a method is overridden, 1 for a container, 2 for an application
+     */
+    public static function detectStockResolutionMode(string $class): int
+    {
+        if (isset(self::$stockResolutionModes[$class])) {
+            return self::$stockResolutionModes[$class];
+        }
+
+        $application = \Illuminate\Foundation\Application::class;
+
+        $mode = is_a($class, $application, true) ? 2 : 1;
+
+        if ($class !== self::class && $class !== $application) {
+            foreach ((new ReflectionClass($class))->getMethods() as $method) {
+                if ($method->class === self::class || $method->class === $application) {
+                    continue;
+                }
+
+                if (method_exists(self::class, $method->name) ||
+                    in_array(strtolower($method->name), ['isdeferredservice', 'loaddeferredproviderifneeded', 'loaddeferredprovider'], true)) {
+                    $mode = 0;
+
+                    break;
+                }
+            }
+        }
+
+        return self::$stockResolutionModes[$class] = $mode;
+    }
+
+    /**
+     * Contextual bindings are keyed by the concrete being built, so they can
+     * only apply while that concrete is on top of the build stack.
+     */
+    private function hasContextualBindingsForCurrentBuild(): bool
+    {
+        return $this->contextual !== [] && $this->buildStack !== [] &&
+            isset($this->contextual[$this->buildStack[count($this->buildStack) - 1]]);
+    }
+
+    /**
      * Return an existing singleton only when resolving it cannot invoke hooks
      * or select a different contextual binding.
      *
@@ -295,9 +423,10 @@ class Container implements ArrayAccess, ContainerContract
      */
     public function getResolvedInstanceWithoutHooks(string $abstract): mixed
     {
-        if (($this::class !== self::class && $this::class !== \Illuminate\Foundation\Application::class) ||
-            $this->contextual !== [] || $this->globalBeforeResolvingCallbacks !== [] ||
-            $this->beforeResolvingCallbacks !== []) {
+        if (($this->stockResolutionMode ??= self::detectStockResolutionMode($this::class)) === 0 ||
+            $this->globalBeforeResolvingCallbacks !== [] ||
+            $this->beforeResolvingCallbacks !== [] ||
+            ($this->contextual !== [] && $this->hasContextualBindingsForCurrentBuild())) {
             return null;
         }
 
@@ -320,11 +449,17 @@ class Container implements ArrayAccess, ContainerContract
             return true;
         }
 
-        if (! class_exists($abstract)) {
+        // A cached answer means the class was already reflected, which spares
+        // the autoloader a lookup for abstracts that are not class names.
+        if (array_key_exists($abstract, $this->checkedForSingletonOrScopedAttributes)) {
+            $scopedType = $this->checkedForSingletonOrScopedAttributes[$abstract];
+        } elseif (! class_exists($abstract)) {
             return false;
+        } else {
+            $scopedType = $this->getScopedTyped($abstract);
         }
 
-        if (($scopedType = $this->getScopedTyped($abstract)) === null) {
+        if ($scopedType === null) {
             return false;
         }
 
@@ -850,6 +985,35 @@ class Container implements ArrayAccess, ContainerContract
      */
     protected function getClassForCallable($callback)
     {
+        // The scope class of an [object or class, method] callable depends only
+        // on the class and the method, so it is reflected once per pair.
+        if (is_array($callback) && count($callback) === 2 &&
+            isset($callback[0], $callback[1]) && is_string($callback[1])) {
+            $target = $callback[0];
+
+            $key = is_string($target)
+                ? "s\0{$target}\0{$callback[1]}"
+                : (is_object($target) && ! $target instanceof Closure ? 'o\0'.$target::class."\0{$callback[1]}" : null);
+
+            if ($key !== null) {
+                if (isset(self::$callableScopes[$key])) {
+                    return self::$callableScopes[$key];
+                }
+
+                if (is_callable($callback) &&
+                    ! ($reflector = new ReflectionFunction($callback(...)))->isAnonymous() &&
+                    is_string($class = $reflector->getClosureScopeClass()->name ?? false)) {
+                    if (count(self::$callableScopes) >= 1024) {
+                        self::$callableScopes = [];
+                    }
+
+                    return self::$callableScopes[$key] = $class;
+                }
+
+                return false;
+            }
+        }
+
         if (is_callable($callback) &&
             ! ($reflector = new ReflectionFunction($callback(...)))->isAnonymous()) {
             return $reflector->getClosureScopeClass()->name ?? false;
@@ -940,30 +1104,72 @@ class Container implements ArrayAccess, ContainerContract
      */
     protected function resolve($abstract, $parameters = [], $raiseEvents = true)
     {
-        $abstract = $this->getAlias($abstract);
+        $stock = ($this->stockResolutionMode ??= self::detectStockResolutionMode($this::class)) !== 0;
 
-        if ($parameters === [] && is_string($abstract)) {
-            if (isset($this->instances[$abstract]) &&
-                ($this::class === self::class || $this::class === \Illuminate\Foundation\Application::class) &&
-                $this->contextual === [] &&
-                $this->globalBeforeResolvingCallbacks === [] &&
-                $this->beforeResolvingCallbacks === []) {
-                return $this->instances[$abstract];
-            }
+        if (! $stock) {
+            $abstract = $this->getAlias($abstract);
+        } elseif (isset($this->aliases[$abstract])) {
+            // A single alias hop needs no loop; chains keep getAlias()'s cycle check.
+            $target = $this->aliases[$abstract];
 
-            if ($this->canResolvePlainClass($abstract)) {
-                $object = new $abstract;
+            $abstract = isset($this->aliases[$target]) ? $this->getAlias($abstract) : $target;
+        }
 
-                $this->markPlainClassResolved($abstract);
+        if ($stock && $parameters === []) {
+            if (isset($this->instances[$abstract])) {
+                // Contextual bindings only apply to the concrete on top of the
+                // build stack, so bindings for other classes cannot change this.
+                if ($this->globalBeforeResolvingCallbacks === [] &&
+                    $this->beforeResolvingCallbacks === [] &&
+                    ($this->contextual === [] || $this->buildStack === [] ||
+                        ! isset($this->contextual[$this->buildStack[count($this->buildStack) - 1]]))) {
+                    return $this->instances[$abstract];
+                }
+            } elseif (is_string($abstract) && ! isset($this->bindings[$abstract])) {
+                $plan = self::$constructorPlans[$abstract] ?? null;
 
-                return $object;
+                if ($plan === null) {
+                    // The class has not been compiled yet. Plain classes are
+                    // recorded with an empty plan for the following resolves.
+                    if ($this->canResolvePlainClass($abstract)) {
+                        $object = new $abstract;
+
+                        $this->markPlainClassResolved($abstract);
+
+                        return $object;
+                    }
+                } elseif ($plan !== false &&
+                    empty($this->extenders[$abstract]) &&
+                    ($this->contextual === [] || ! $this->hasContextualBindingsForCurrentBuild()) &&
+                    ($this->stockResolutionMode !== 2 || ! $this->isDeferredService($abstract)) &&
+                    ! $this->plainClassHasResolutionHooks($abstract)) {
+                    // An unbound, unaliased class with a compiled constructor plan
+                    // and no matching hooks, extenders or contextual bindings is
+                    // built exactly as the general path would build it.
+                    if ($plan === []) {
+                        $object = new $abstract;
+                    } else {
+                        $this->with[] = [];
+
+                        $object = $this->build($abstract);
+
+                        array_pop($this->with);
+                    }
+
+                    if (! isset($this->resolved[$abstract])) {
+                        $this->markPlainClassResolved($abstract);
+                    }
+
+                    return $object;
+                }
             }
         }
 
         // First we'll fire any event handlers which handle the "before" resolving of
         // specific types. This gives some hooks the chance to add various extends
         // calls to change the resolution of objects that they're interested in.
-        if ($raiseEvents) {
+        if ($raiseEvents &&
+            (! $stock || $this->globalBeforeResolvingCallbacks !== [] || $this->beforeResolvingCallbacks !== [])) {
             $this->fireBeforeResolvingCallbacks($abstract, $parameters);
         }
 
@@ -1043,41 +1249,7 @@ class Container implements ArrayAccess, ContainerContract
      */
     private function canSkipStockMiddlewareConstruction(string $abstract): bool
     {
-        $dependencies = match ($abstract) {
-            \Illuminate\Foundation\Http\Middleware\PreventRequestsDuringMaintenance::class => [
-                \Illuminate\Contracts\Foundation\Application::class,
-            ],
-            \Illuminate\Routing\Middleware\SubstituteBindings::class => [
-                \Illuminate\Contracts\Routing\Registrar::class,
-            ],
-            \Illuminate\Http\Middleware\HandleCors::class => [
-                \Illuminate\Contracts\Container\Container::class,
-                \Fruitcake\Cors\CorsService::class,
-            ],
-            \Illuminate\Auth\Middleware\Authenticate::class => [
-                \Illuminate\Contracts\Auth\Factory::class,
-            ],
-            \Illuminate\Auth\Middleware\Authorize::class => [
-                \Illuminate\Contracts\Auth\Access\Gate::class,
-            ],
-            \Illuminate\Routing\Middleware\ThrottleRequests::class => [
-                \Illuminate\Cache\RateLimiter::class,
-            ],
-            \Illuminate\Routing\Middleware\ThrottleRequestsWithRedis::class => [
-                \Illuminate\Cache\RateLimiter::class,
-                \Illuminate\Contracts\Redis\Factory::class,
-            ],
-            \Illuminate\View\Middleware\ShareErrorsFromSession::class => [
-                \Illuminate\Contracts\View\Factory::class,
-            ],
-            \Illuminate\Cookie\Middleware\AddQueuedCookiesToResponse::class => [
-                \Illuminate\Contracts\Cookie\QueueingFactory::class,
-            ],
-            \Illuminate\Cookie\Middleware\EncryptCookies::class => [
-                \Illuminate\Contracts\Encryption\Encrypter::class,
-            ],
-            default => null,
-        };
+        $dependencies = self::STOCK_MIDDLEWARE_DEPENDENCIES[$abstract] ?? null;
 
         if ($dependencies === null || ! class_exists($abstract, false) ||
             ! $this->canResolveUnboundClass($abstract) || $this->plainClassHasResolutionHooks($abstract)) {
@@ -1104,11 +1276,13 @@ class Container implements ArrayAccess, ContainerContract
 
     private function canResolvePlainClass(string $abstract): bool
     {
-        if (($this::class !== self::class && $this::class !== \Illuminate\Foundation\Application::class) ||
+        $mode = $this->stockResolutionMode ??= self::detectStockResolutionMode($this::class);
+
+        if ($mode === 0 ||
             isset($this->aliases[$abstract]) || isset($this->bindings[$abstract]) ||
             isset($this->instances[$abstract]) || ! empty($this->extenders[$abstract]) ||
-            $this->contextual !== [] ||
-            ($this::class === \Illuminate\Foundation\Application::class && $this->isDeferredService($abstract))) {
+            ($this->contextual !== [] && $this->hasContextualBindingsForCurrentBuild()) ||
+            ($mode === 2 && $this->isDeferredService($abstract))) {
             return false;
         }
 
@@ -1123,23 +1297,41 @@ class Container implements ArrayAccess, ContainerContract
             $plain = $reflection->isInstantiable() && $reflection->getConstructor() === null &&
                 $reflection->getAttributes() === [] && ! $reflection->implementsInterface(SelfBuilding::class);
 
-            if (count($classes) < 1024) {
-                $classes[$abstract] = $plain;
+            if (count($classes) >= 1024) {
+                $classes = [];
             }
+
+            $classes[$abstract] = $plain;
         } else {
             $plain = $classes[$abstract];
         }
 
-        return $plain && ! $this->plainClassHasResolutionHooks($abstract);
+        if (! $plain) {
+            return false;
+        }
+
+        // A plain class has the same empty plan that build() would compile,
+        // which lets the following resolves skip these checks.
+        if (! isset(self::$constructorPlans[$abstract])) {
+            if (count(self::$constructorPlans) >= 1024) {
+                self::$constructorPlans = [];
+            }
+
+            self::$constructorPlans[$abstract] = [];
+        }
+
+        return ! $this->plainClassHasResolutionHooks($abstract);
     }
 
     private function canResolveUnboundClass(string $abstract): bool
     {
-        return ($this::class === self::class || $this::class === \Illuminate\Foundation\Application::class) &&
+        $mode = $this->stockResolutionMode ??= self::detectStockResolutionMode($this::class);
+
+        return $mode !== 0 &&
             ! isset($this->aliases[$abstract]) && ! isset($this->bindings[$abstract]) &&
             ! isset($this->instances[$abstract]) && empty($this->extenders[$abstract]) &&
-            $this->contextual === [] &&
-            ($this::class !== \Illuminate\Foundation\Application::class || ! $this->isDeferredService($abstract));
+            ($this->contextual === [] || ! $this->hasContextualBindingsForCurrentBuild()) &&
+            ($mode !== 2 || ! $this->isDeferredService($abstract));
     }
 
     private function markPlainClassResolved(string $abstract): void
@@ -1384,13 +1576,11 @@ class Container implements ArrayAccess, ContainerContract
             }
         }
 
-        static $plans = [];
-
         $cacheable = is_string($concrete) &&
-            ($this::class === self::class || $this::class === \Illuminate\Foundation\Application::class);
+            ($this->stockResolutionMode ??= self::detectStockResolutionMode($this::class)) !== 0;
 
-        if ($cacheable && isset($plans[$concrete]) && is_array($plans[$concrete])) {
-            $dependencies = $plans[$concrete];
+        if ($cacheable && isset(self::$constructorPlans[$concrete]) && is_array(self::$constructorPlans[$concrete])) {
+            $dependencies = self::$constructorPlans[$concrete];
 
             if ($dependencies === []) {
                 return new $concrete;
@@ -1399,7 +1589,7 @@ class Container implements ArrayAccess, ContainerContract
             $this->buildStack[] = $concrete;
 
             try {
-                $overrides = $this->with !== [] ? array_last($this->with) : [];
+                $overrides = $this->with !== [] ? $this->with[array_key_last($this->with)] : [];
                 $hasOverrides = $overrides !== [];
                 $instances = [];
 
@@ -1416,8 +1606,10 @@ class Container implements ArrayAccess, ContainerContract
                     if ($kind === 'c') {
                         $class = $entry[2];
 
+                        // Contextual bindings are keyed by the class being built, so
+                        // bindings registered for any other class do not apply here.
                         if (isset($this->instances[$class]) && ! isset($this->aliases[$class]) &&
-                            $this->contextual === [] &&
+                            ! isset($this->contextual[$concrete]) &&
                             $this->globalBeforeResolvingCallbacks === [] &&
                             $this->beforeResolvingCallbacks === []) {
                             $instances[] = $this->instances[$class];
@@ -1428,10 +1620,10 @@ class Container implements ArrayAccess, ContainerContract
                         $class = $entry[2];
 
                         if (! $this->bound($class) &&
-                            ($this->contextual === [] || $this->findInContextualBindings($class) === null)) {
+                            (! isset($this->contextual[$concrete]) || $this->findInContextualBindings($class) === null)) {
                             $instances[] = $entry[3]->getDefaultValue();
                         } elseif (isset($this->instances[$class]) && ! isset($this->aliases[$class]) &&
-                            $this->contextual === [] &&
+                            ! isset($this->contextual[$concrete]) &&
                             $this->globalBeforeResolvingCallbacks === [] &&
                             $this->beforeResolvingCallbacks === []) {
                             $instances[] = $this->instances[$class];
@@ -1439,7 +1631,7 @@ class Container implements ArrayAccess, ContainerContract
                             $instances[] = $this->make($class);
                         }
                     } else {
-                        if ($this->contextual !== [] && ! is_null($contextual = $this->getContextualConcrete('$'.$name))) {
+                        if (isset($this->contextual[$concrete]) && ! is_null($contextual = $this->getContextualConcrete('$'.$name))) {
                             $instances[] = Util::unwrapIfClosure($contextual, $this);
                         } else {
                             $instances[] = $entry[2]->getDefaultValue();
@@ -1481,8 +1673,12 @@ class Container implements ArrayAccess, ContainerContract
         if (is_null($constructor)) {
             $attributes = $reflector->getAttributes();
 
-            if ($cacheable && ! $selfBuilding && ! isset($plans[$concrete]) && count($plans) < 1024) {
-                $plans[$concrete] = $attributes === [] ? [] : false;
+            if ($cacheable && ! $selfBuilding && ! isset(self::$constructorPlans[$concrete])) {
+                if (count(self::$constructorPlans) >= 1024) {
+                    self::$constructorPlans = [];
+                }
+
+                self::$constructorPlans[$concrete] = $attributes === [] ? [] : false;
             }
 
             $this->fireAfterResolvingAttributeCallbacks($attributes, $instance = new $concrete);
@@ -1494,8 +1690,12 @@ class Container implements ArrayAccess, ContainerContract
 
         $dependencies = $constructor->getParameters();
 
-        if ($cacheable && ! $selfBuilding && ! isset($plans[$concrete]) && count($plans) < 1024) {
-            $plans[$concrete] = $this->compileConstructorPlan($reflector, $dependencies);
+        if ($cacheable && ! $selfBuilding && ! isset(self::$constructorPlans[$concrete])) {
+            if (count(self::$constructorPlans) >= 1024) {
+                self::$constructorPlans = [];
+            }
+
+            self::$constructorPlans[$concrete] = $this->compileConstructorPlan($reflector, $dependencies);
         }
 
         // Once we have all the constructor's parameters we can create each of the
@@ -1659,7 +1859,7 @@ class Container implements ArrayAccess, ContainerContract
      */
     protected function getLastParameterOverride()
     {
-        return count($this->with) ? array_last($this->with) : [];
+        return $this->with !== [] ? $this->with[array_key_last($this->with)] : [];
     }
 
     /**
@@ -1826,6 +2026,8 @@ class Container implements ArrayAccess, ContainerContract
         }
 
         $this->resolutionCallbackRevision = ++self::$nextResolutionCallbackRevision;
+
+        $this->matchedResolutionCallbacks = [[], []];
     }
 
     /**
@@ -1847,6 +2049,8 @@ class Container implements ArrayAccess, ContainerContract
         }
 
         $this->resolutionCallbackRevision = ++self::$nextResolutionCallbackRevision;
+
+        $this->matchedResolutionCallbacks = [[], []];
     }
 
     /**
@@ -1868,6 +2072,8 @@ class Container implements ArrayAccess, ContainerContract
         }
 
         $this->resolutionCallbackRevision = ++self::$nextResolutionCallbackRevision;
+
+        $this->matchedResolutionCallbacks = [[], []];
     }
 
     /**
@@ -1921,6 +2127,38 @@ class Container implements ArrayAccess, ContainerContract
      */
     protected function fireResolvingCallbacks($abstract, $object)
     {
+        if ($this->stockResolutionMode !== null && $this->stockResolutionMode !== 0 &&
+            is_string($abstract) && is_object($object)) {
+            if ($this->globalResolvingCallbacks === [] && $this->resolvingCallbacks === [] &&
+                $this->globalAfterResolvingCallbacks === [] && $this->afterResolvingCallbacks === []) {
+                return;
+            }
+
+            // The typed callbacks are looked up after the callbacks before them
+            // have run, since a callback may register further callbacks.
+            foreach ($this->globalResolvingCallbacks as $callback) {
+                $callback($object, $this);
+            }
+
+            if ($this->resolvingCallbacks !== []) {
+                foreach ($this->matchResolutionCallbacks(0, $abstract, $object) as $callback) {
+                    $callback($object, $this);
+                }
+            }
+
+            foreach ($this->globalAfterResolvingCallbacks as $callback) {
+                $callback($object, $this);
+            }
+
+            if ($this->afterResolvingCallbacks !== []) {
+                foreach ($this->matchResolutionCallbacks(1, $abstract, $object) as $callback) {
+                    $callback($object, $this);
+                }
+            }
+
+            return;
+        }
+
         $this->fireCallbackArray($object, $this->globalResolvingCallbacks);
 
         $this->fireCallbackArray(
@@ -1928,6 +2166,57 @@ class Container implements ArrayAccess, ContainerContract
         );
 
         $this->fireAfterResolvingCallbacks($abstract, $object);
+    }
+
+    /**
+     * Get the resolving (0) or after resolving (1) callbacks that match the
+     * abstract and the object, remembered per abstract and object class.
+     *
+     * A callback type that was not loaded is checked again on each use, as
+     * it may since have been declared as an alias of one of the object's types.
+     *
+     * @param  object  $object
+     */
+    private function matchResolutionCallbacks(int $phase, string $abstract, $object): array
+    {
+        $key = $abstract."\0".$object::class;
+
+        if (isset($this->matchedResolutionCallbacks[$phase][$key])) {
+            [$callbacks, $unloaded] = $this->matchedResolutionCallbacks[$phase][$key];
+
+            foreach ($unloaded as $type) {
+                if (class_exists($type, false) || interface_exists($type, false)) {
+                    $callbacks = null;
+
+                    break;
+                }
+            }
+
+            if ($callbacks !== null) {
+                return $callbacks;
+            }
+        }
+
+        $callbacksPerType = $phase === 0 ? $this->resolvingCallbacks : $this->afterResolvingCallbacks;
+
+        $callbacks = $this->getCallbacksForType($abstract, $object, $callbacksPerType);
+
+        $unloaded = [];
+
+        foreach ($callbacksPerType as $type => $_) {
+            if (is_string($type) && $type !== $abstract &&
+                ! class_exists($type, false) && ! interface_exists($type, false)) {
+                $unloaded[] = $type;
+            }
+        }
+
+        if (count($this->matchedResolutionCallbacks[$phase]) >= 1024) {
+            $this->matchedResolutionCallbacks[$phase] = [];
+        }
+
+        $this->matchedResolutionCallbacks[$phase][$key] = [$callbacks, $unloaded];
+
+        return $callbacks;
     }
 
     /**
@@ -2156,6 +2445,8 @@ class Container implements ArrayAccess, ContainerContract
     public function flush()
     {
         $this->resolutionCallbackRevision = ++self::$nextResolutionCallbackRevision;
+
+        $this->matchedResolutionCallbacks = [[], []];
 
         $this->aliases = [];
         $this->resolved = [];

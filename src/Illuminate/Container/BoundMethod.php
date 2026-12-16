@@ -18,6 +18,16 @@ use function is_string;
 class BoundMethod
 {
     /**
+     * Compiled parameter plans per Class::method or function name.
+     *
+     * Only reflection metadata is kept; default values, attribute instances
+     * and dependencies are produced again on every call.
+     *
+     * @var array<string, array<int, array>>
+     */
+    private static array $plans = [];
+
+    /**
      * Call the given Closure / class@method and inject its dependencies.
      *
      * @param  \Illuminate\Container\Container  $container
@@ -36,6 +46,20 @@ class BoundMethod
 
         if (static::isCallableWithAtSign($callback) || $defaultMethod) {
             return static::callClass($container, $callback, $parameters, $defaultMethod);
+        }
+
+        // Subclasses may override how dependencies are gathered, so only the
+        // stock class uses the compiled parameter plans.
+        if (static::class === self::class) {
+            if (is_array($callback)) {
+                $method = self::normalizeMethod($callback);
+
+                if ($container->hasMethodBinding($method)) {
+                    return $container->callMethodBinding($method, $callback[0]);
+                }
+            }
+
+            return $callback(...self::resolvePlannedDependencies($container, $callback, $parameters));
         }
 
         return static::callBoundMethod($container, $callback, function () use ($container, $callback, $parameters) {
@@ -132,6 +156,118 @@ class BoundMethod
         }
 
         return array_merge($dependencies, array_values($parameters));
+    }
+
+    /**
+     * Get the dependencies for a callback using its compiled parameter plan.
+     *
+     * This mirrors addDependencyForCallParameter() for every parameter.
+     *
+     * @param  \Illuminate\Container\Container  $container
+     * @param  callable|string  $callback
+     * @return array<int, mixed>
+     *
+     * @throws \ReflectionException
+     * @throws \Illuminate\Contracts\Container\BindingResolutionException
+     */
+    private static function resolvePlannedDependencies($container, $callback, array $parameters)
+    {
+        $key = null;
+
+        if (is_array($callback)) {
+            if (count($callback) === 2 && isset($callback[0], $callback[1]) && is_string($callback[1])) {
+                if (is_string($callback[0])) {
+                    $key = $callback[0].'::'.$callback[1];
+                } elseif (is_object($callback[0]) && ! $callback[0] instanceof Closure) {
+                    $key = $callback[0]::class.'::'.$callback[1];
+                }
+            }
+        } elseif (is_string($callback)) {
+            $key = $callback;
+        } elseif (is_object($callback) && ! $callback instanceof Closure) {
+            $key = $callback::class.'::__invoke';
+        }
+
+        if ($key !== null && isset(self::$plans[$key])) {
+            $plan = self::$plans[$key];
+        } else {
+            $plan = [];
+
+            foreach (self::getCallReflector($callback)->getParameters() as $parameter) {
+                $plan[] = [
+                    $parameter->getName(),
+                    Util::getContextualAttributeFromDependency($parameter),
+                    Util::getParameterClassName($parameter),
+                    $parameter->isVariadic(),
+                    $parameter->isDefaultValueAvailable(),
+                    $parameter->isOptional(),
+                    $parameter->getAttributes() !== [],
+                    $parameter,
+                ];
+            }
+
+            if ($key !== null) {
+                if (count(self::$plans) >= 1024) {
+                    self::$plans = [];
+                }
+
+                self::$plans[$key] = $plan;
+            }
+        }
+
+        if ($plan === []) {
+            return $parameters === [] ? [] : array_values($parameters);
+        }
+
+        $dependencies = [];
+
+        foreach ($plan as [$name, $attribute, $className, $variadic, $hasDefault, $optional, $hasAttributes, $parameter]) {
+            if ($parameters !== [] && array_key_exists($name, $parameters)) {
+                $pending = [$parameters[$name]];
+
+                unset($parameters[$name]);
+            } elseif ($attribute !== null) {
+                $pending = [$container->resolveFromAttribute($attribute, $parameter)];
+            } elseif ($className !== null) {
+                if ($parameters !== [] && array_key_exists($className, $parameters)) {
+                    $pending = [$parameters[$className]];
+
+                    unset($parameters[$className]);
+                } elseif ($variadic) {
+                    $variadicDependencies = $container->make($className);
+
+                    $pending = is_array($variadicDependencies)
+                        ? array_values($variadicDependencies)
+                        : [$variadicDependencies];
+                } elseif ($hasDefault && ! $container->bound($className)) {
+                    $pending = [$parameter->getDefaultValue()];
+                } else {
+                    $pending = [$container->make($className)];
+                }
+            } elseif ($hasDefault) {
+                $pending = [$parameter->getDefaultValue()];
+            } elseif (! $optional) {
+                $message = "Unable to resolve dependency [{$parameter}] in class {$parameter->getDeclaringClass()->getName()}";
+
+                throw new BindingResolutionException($message);
+            } else {
+                continue;
+            }
+
+            foreach ($pending as $dependency) {
+                if ($hasAttributes) {
+                    $container->fireAfterResolvingAttributeCallbacks($parameter->getAttributes(), $dependency);
+                }
+
+                $dependencies[] = $dependency;
+            }
+        }
+
+        foreach ($parameters as $parameter) {
+            $dependencies[] = $parameter;
+        }
+
+        return $dependencies;
     }
 
     /**

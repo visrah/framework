@@ -277,6 +277,105 @@ class ContainerCallTest extends TestCase
 
         $this->assertInstanceOf(ContainerCallConcreteStub::class, $result);
     }
+
+    public function testRepeatedCallsResolveDependenciesAgainEachTime()
+    {
+        $container = new Container;
+        $instance = new ContainerCallRepeatedStub;
+
+        $first = $container->call([$instance, 'inject']);
+        $second = $container->call([$instance, 'inject']);
+
+        $this->assertInstanceOf(ContainerCallConcreteStub::class, $first[0]);
+        $this->assertNotSame($first[0], $second[0]);
+        $this->assertSame('taylor', $second[1]);
+
+        $container->instance(ContainerCallConcreteStub::class, $shared = new ContainerCallConcreteStub);
+
+        $this->assertSame($shared, $container->call([$instance, 'inject'])[0]);
+        $this->assertSame([], $container->call([$instance, 'nothing']));
+        $this->assertSame(['extra'], $container->call([$instance, 'nothing'], ['unknown' => 'extra']));
+    }
+
+    public function testRepeatedCallsHonorNamedAndClassKeyedParameters()
+    {
+        $container = new Container;
+        $instance = new ContainerCallRepeatedStub;
+        $given = new ContainerCallConcreteStub;
+
+        for ($i = 0; $i < 2; $i++) {
+            $this->assertSame([$given, 'named'], $container->call([$instance, 'inject'], ['stub' => $given, 'default' => 'named']));
+            $this->assertSame([$given, 'taylor'], $container->call([$instance, 'inject'], [ContainerCallConcreteStub::class => $given]));
+            $this->assertSame([$given, 'taylor', 'trailing'], $container->call([$instance, 'inject'], ['stub' => $given, 'trailing']));
+            $this->assertNotSame($given, $container->call([$instance, 'inject'])[0]);
+        }
+    }
+
+    public function testMethodBindingRegisteredAfterAMethodWasCalledIsUsed()
+    {
+        $container = new Container;
+        $instance = new ContainerCallRepeatedStub;
+
+        $this->assertSame([], $container->call([$instance, 'nothing']));
+        $this->assertCount(2, $container->call([$instance, 'inject']));
+
+        $container->bindMethod(ContainerCallRepeatedStub::class.'@nothing', fn ($stub) => 'bound nothing');
+        $container->bindMethod([ContainerCallRepeatedStub::class, 'inject'], fn ($stub, $container) => [$stub, $container]);
+
+        $this->assertSame('bound nothing', $container->call([$instance, 'nothing']));
+        $this->assertSame([$instance, $container], $container->call([$instance, 'inject']));
+        $this->assertSame([], (new Container)->call([$instance, 'nothing']));
+    }
+
+    public function testRepeatedCallsDoNotShareDefaultValuesOrPlansBetweenObjectsOfDifferentClasses()
+    {
+        $container = new Container;
+
+        $this->assertSame('parent', $container->call([new ContainerCallRepeatedStub, 'name']));
+        $this->assertSame('child', $container->call([new ContainerCallRepeatedChildStub, 'name']));
+        $this->assertSame('parent', $container->call([new ContainerCallRepeatedStub, 'name']));
+        $this->assertSame('child given', $container->call([new ContainerCallRepeatedChildStub, 'name'], ['suffix' => ' given']));
+
+        $first = $container->call([new ContainerCallRepeatedStub, 'fresh']);
+        $second = $container->call([new ContainerCallRepeatedStub, 'fresh']);
+
+        $this->assertNotSame($first, $second);
+    }
+
+    public function testRepeatedCallsKeepContextualBindingsOfTheCalledClass()
+    {
+        $container = new Container;
+        $instance = new ContainerCallRepeatedStub;
+
+        $this->assertNotInstanceOf(ContainerCallContextualConcreteStub::class, $container->call([$instance, 'inject'])[0]);
+
+        $container->when(ContainerCallRepeatedStub::class)
+            ->needs(ContainerCallConcreteStub::class)
+            ->give(ContainerCallContextualConcreteStub::class);
+
+        $this->assertInstanceOf(ContainerCallContextualConcreteStub::class, $container->call([$instance, 'inject'])[0]);
+        $this->assertInstanceOf(ContainerCallContextualConcreteStub::class, $container->call([$instance, 'inject'])[0]);
+        $this->assertNotInstanceOf(ContainerCallContextualConcreteStub::class, $container->make(ContainerCallConcreteStub::class));
+    }
+
+    public function testRepeatedCallsStillReportUnresolvableParameters()
+    {
+        $container = new Container;
+        $instance = new ContainerCallRepeatedStub;
+
+        for ($i = 0; $i < 2; $i++) {
+            try {
+                $container->call([$instance, 'required']);
+
+                $this->fail('Expected a binding resolution exception.');
+            } catch (BindingResolutionException $e) {
+                $this->assertStringContainsString('Unable to resolve dependency [Parameter #0 [ <required> $value ]]', $e->getMessage());
+            }
+        }
+
+        $this->assertSame('given', $container->call([$instance, 'required'], ['value' => 'given']));
+        $this->assertNull($container->call([$instance, 'required'], ['value' => null]));
+    }
 }
 
 class ContainerTestCallStub
@@ -351,5 +450,41 @@ class ContainerCallCallableClassStringStub
     public function __invoke(ContainerTestCallStub $dependency): array
     {
         return [$this->stub, $this->default, $dependency];
+    }
+}
+
+class ContainerCallRepeatedStub
+{
+    public function nothing()
+    {
+        return func_get_args();
+    }
+
+    public function inject(ContainerCallConcreteStub $stub, $default = 'taylor')
+    {
+        return func_get_args();
+    }
+
+    public function name($suffix = '')
+    {
+        return 'parent'.$suffix;
+    }
+
+    public function fresh(stdClass $value = new stdClass)
+    {
+        return $value;
+    }
+
+    public function required($value)
+    {
+        return $value;
+    }
+}
+
+class ContainerCallRepeatedChildStub extends ContainerCallRepeatedStub
+{
+    public function name($suffix = '')
+    {
+        return 'child'.$suffix;
     }
 }

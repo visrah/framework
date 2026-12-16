@@ -7,9 +7,11 @@ use Illuminate\Contracts\Container\Container;
 use Illuminate\Contracts\Pipeline\Pipeline as PipelineContract;
 use Illuminate\Support\Traits\Conditionable;
 use Illuminate\Support\Traits\Macroable;
+use ReflectionMethod;
 use RuntimeException;
 use Throwable;
 
+use function array_key_exists;
 use function func_get_args;
 use function is_array;
 use function is_callable;
@@ -63,6 +65,13 @@ class Pipeline implements PipelineContract
      * @var string|null|\UnitEnum|false
      */
     protected $withinTransaction = false;
+
+    /**
+     * Whether each pipeline class keeps the stock carry() and prepareDestination().
+     *
+     * @var array<class-string, bool>
+     */
+    private static array $stockOnions = [];
 
     /**
      * Create a new class instance.
@@ -131,9 +140,14 @@ class Pipeline implements PipelineContract
      */
     public function then(Closure $destination)
     {
-        $pipeline = array_reduce(
-            array_reverse($this->pipes()), $this->carry(), $this->prepareDestination($destination)
-        );
+        // The stock onion is assembled one slice at a time as the passable
+        // travels through it. A subclass that customizes how slices or the
+        // destination are built keeps the eagerly reduced onion.
+        $pipeline = (self::$stockOnions[static::class] ??= self::usesStockOnion(static::class))
+            ? $this->slice(array_values($this->pipes()), 0, $destination)
+            : array_reduce(
+                array_reverse($this->pipes()), $this->carry(), $this->prepareDestination($destination)
+            );
 
         try {
             return $this->withinTransaction !== false
@@ -234,6 +248,74 @@ class Pipeline implements PipelineContract
                     return $this->handleException($passable, $e);
                 }
             };
+        };
+    }
+
+    /**
+     * Determine whether a pipeline class keeps the stock onion construction.
+     *
+     * @param  class-string  $class
+     */
+    private static function usesStockOnion(string $class): bool
+    {
+        return (new ReflectionMethod($class, 'carry'))->class === self::class &&
+            (new ReflectionMethod($class, 'prepareDestination'))->class === self::class;
+    }
+
+    /**
+     * Get the slice of the onion at the given position, creating the next
+     * slice only once the pipe at this position is reached.
+     *
+     * This must behave exactly like the Closures built by carry().
+     *
+     * @param  array<int, mixed>  $pipes
+     * @return \Closure
+     */
+    private function slice(array $pipes, int $index, Closure $destination)
+    {
+        if (! array_key_exists($index, $pipes)) {
+            return function ($passable) use ($destination) {
+                try {
+                    return $destination($passable);
+                } catch (Throwable $e) {
+                    return $this->handleException($passable, $e);
+                }
+            };
+        }
+
+        return function ($passable) use ($pipes, $index, $destination) {
+            try {
+                $pipe = $pipes[$index];
+                $stack = $this->slice($pipes, $index + 1, $destination);
+
+                if (is_callable($pipe)) {
+                    return $pipe($passable, $stack);
+                } elseif (! is_object($pipe)) {
+                    [$name, $parameters] = $this->parsePipeString($pipe);
+
+                    $pipe = $this->getContainer()->make($name);
+
+                    if ($parameters === []) {
+                        $carry = method_exists($pipe, $this->method)
+                            ? $pipe->{$this->method}($passable, $stack)
+                            : $pipe($passable, $stack);
+                    } else {
+                        $carry = method_exists($pipe, $this->method)
+                            ? $pipe->{$this->method}($passable, $stack, ...$parameters)
+                            : $pipe($passable, $stack, ...$parameters);
+                    }
+
+                    return $this->handleCarry($carry);
+                } else {
+                    $carry = method_exists($pipe, $this->method)
+                        ? $pipe->{$this->method}($passable, $stack)
+                        : $pipe($passable, $stack);
+
+                    return $this->handleCarry($carry);
+                }
+            } catch (Throwable $e) {
+                return $this->handleException($passable, $e);
+            }
         };
     }
 

@@ -1076,17 +1076,30 @@ class Application extends Container implements ApplicationContract, CachesConfig
      */
     public function make($abstract, array $parameters = [])
     {
-        $abstract = $this->getAlias($abstract);
+        // Subclasses keep these shortcuts unless they override a container method.
+        $stock = ($this->stockResolutionMode ??= self::detectStockResolutionMode($this::class)) !== 0;
+
+        if (! $stock) {
+            $abstract = $this->getAlias($abstract);
+        } elseif (isset($this->aliases[$abstract])) {
+            // A single alias hop needs no loop; chains keep getAlias()'s cycle check.
+            $target = $this->aliases[$abstract];
+
+            $abstract = isset($this->aliases[$target]) ? $this->getAlias($abstract) : $target;
+        }
 
         // An existing singleton requires neither deferred provider registration
         // nor contextual construction when there are no before-resolving hooks.
-        if ($this::class === self::class && $parameters === [] &&
-            isset($this->instances[$abstract]) && $this->contextual === [] &&
-            $this->globalBeforeResolvingCallbacks === [] && $this->beforeResolvingCallbacks === []) {
+        // Contextual bindings only apply to the concrete currently being built.
+        if ($stock && $parameters === [] &&
+            isset($this->instances[$abstract]) &&
+            $this->globalBeforeResolvingCallbacks === [] && $this->beforeResolvingCallbacks === [] &&
+            ($this->contextual === [] || $this->buildStack === [] ||
+                ! isset($this->contextual[$this->buildStack[count($this->buildStack) - 1]]))) {
             return $this->instances[$abstract];
         }
 
-        if ($this::class === self::class && ! isset($this->deferredServices[$abstract])) {
+        if ($stock && ! isset($this->deferredServices[$abstract])) {
             return parent::resolve($abstract, $parameters);
         }
 
