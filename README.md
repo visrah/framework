@@ -57,21 +57,33 @@ Keep your controllers, models, middleware and business logic. FastLara reduces r
 
 ## Benchmarks
 
-**8.3× higher peak HTTP throughput** in the Chirper development benchmark.
+These figures compare FastLara with Laravel 13.47.0 on the same machine, the same application and the same PHP settings. Each request goes through the real HTTP kernel with the default middleware, cached routes and config, one worker that boots once, PHP 8.3.6 with OPcache and no JIT, and an in-memory SQLite database. There is no web server or network database in these numbers. Each figure is the median of three runs, and run-to-run noise is about 10 to 15 percent.
 
-| HTTP throughput | Peak successful RPS |
-| --- | ---: |
-| Original Laravel (historical baseline) | 137 |
-| FastLara | **1,141.6** |
+| Request | Laravel 13.47 | FastLara | Faster by |
+| --- | ---: | ---: | ---: |
+| JSON hello | 235 µs | 105 µs | 2.2x |
+| One raw query, JSON | 275 µs | 107 µs | 2.6x |
+| `find()` and a JSON resource | 494 µs | 211 µs | 2.3x |
+| 50 rows with eager loading and resources | 4,077 µs | 1,079 µs | 3.8x |
+| Validated POST | 581 µs | 208 µs | 2.8x |
+| Validated POST and insert | 1,005 µs | 413 µs | 2.4x |
+| Web page, file sessions | 1,217 µs | 328 µs | 3.7x |
+| 404 | 246 µs | 87 µs | 2.8x |
 
-| Framework operation | Speedup |
-| --- | ---: |
-| Route matching (10,000 routes) | 61.3× |
-| Eloquent scalar hydration | 7.6× |
-| Model serialization | 3.7× |
-| Dirty tracking | 3.1× |
+On a single CPU, 3,000 requests per second leaves about 330 µs for the whole request, including the web server and the database. Of the routes above, plain JSON, a single raw query, `find()` with a resource and a validated POST fit inside that in PHP alone. A page that loads 50 rows with eager loading does not, at roughly 900 requests per second per core. Your own code, the database and the web server come on top of these figures.
 
-The unchanged Chirper workload uses Eloquent, MySQL and compressed JSON. FastLara was tested with one logical CPU, four FrankenPHP workers, PHP 8.5.13, a 64 MiB tracing JIT buffer and 500 requests per worker. The peak is a ten-second overload window with dropped iterations, not sustainable throughput. Internal measurements are isolated benchmarks; historical runtime settings may differ.
+The web page figure depends on the disk. FastLara rewrites session and file cache entries in place under a lock, which is about 180 µs faster per write than Laravel's rewrite on ext4. Cookie, array or Redis sessions do not need that change.
+
+An earlier version of this page claimed 8.3x higher throughput in a Chirper benchmark. That number compared against a historical baseline that was run with different runtime settings, and it was the peak of an overload window, so it is not a fair measure of the framework alone and has been removed. Part of any gap between two setups comes from the runtime (worker mode, OPcache settings), which Laravel can use as well. Measure your own application with both frameworks on the same machine and at a fixed request rate before you decide.
+
+### Runtime settings
+
+- Use a persistent worker (Octane with FrankenPHP or Swoole) for high request rates. A fresh PHP-FPM request costs about 1.1 ms in boot work alone, even with every cache warm, so it cannot reach 1,000 requests per second on one core.
+- Do not enable `opcache.jit=tracing` on PHP 8.3.6, with FastLara or with Laravel. That PHP version has an engine bug in tracing JIT that can leave a local variable undefined after a recursive call, and a second one that can crash the process. Both were reproduced in small scripts that contain no framework code. Run without JIT, or test `opcache.jit=function` carefully. Check PHP 8.4 and later yourself before using JIT there.
+- Set `opcache.validate_timestamps=0` in production and run `config:cache`, `route:cache`, `event:cache` and `view:cache`.
+- Avoid file sessions on a busy server. Use cookie or Redis sessions, or stateless API routes.
+- Do not check a bcrypt password on every request. A cost 12 check takes about 200 ms. Use a fast hash for API tokens.
+- Memory stayed flat over 20,000 requests on the routes tested. A worker needs about 10 to 15 MB beyond the framework, so 2 GB is not the limit.
 
 ## Installation
 
@@ -143,6 +155,16 @@ Database fast paths can also be set per connection in `config/database.php`. A c
 The cache of prepared reads is kept across inserts, updates, deletes and transactions run by the framework. It is cleared by every other statement on the connection, whichever method sends it: DDL, `USE`, `SET`, `CALL`, `PRAGMA`, `SHOW`, several statements in one string, and anything passed to `unprepared()`. It is also cleared on every call to `getPdo()`, `getReadPdo()` or `getRawPdo()` from application code, by `setPdo()`, `setReadPdo()` and reconnects, after each migration that runs in the same process (for every connection opened in that process), and when attributes of a PDO handed out by `getPdo()` are changed.
 
 A cached statement keeps the column names it had when it was prepared. A schema change made by another process, such as `php artisan migrate` during a deployment, is not visible to a running worker until its cache is cleared, so rows can be returned under the old column names for up to `prepared_reads_ttl` seconds. Restart long-running workers (Octane, queue workers) after migrating, or call `DB::connection()->flushPreparedReads()`. If application code keeps the PDO returned by `getPdo()` and later runs DDL or `USE` through it, call `flushPreparedReads()` afterwards. To skip the extra `use` query after a MySQL connection is opened, set the existing `use_db_after_connecting` key to `false`; the database is already selected through the DSN.
+
+Other settings are off by default and change behavior only when you turn them on:
+
+| Setting | Description |
+| --- | --- |
+| `session.lazy_write` (`SESSION_LAZY_WRITE`) | When a request leaves the session unchanged, only refresh its lifetime instead of writing the payload again. Works with the file driver. If two requests change the same session at once, the last write wins either way. |
+| `session.skip_unchanged_xsrf_cookie` | Do not send the XSRF cookie again when its value has not changed. The cookie's expiry then no longer moves forward on each response. |
+| `app.maintenance.cache_seconds` | Reuse the result of the maintenance mode file check for this many seconds in a long-running worker. `php artisan down` can take that long to apply. |
+| `queue.interruption_poll_interval` | Check the restart signal and paused queues at most once per this many seconds instead of after every job. |
+| Redis queue connection `migration_interval` | Move delayed and expired jobs at most once per this many seconds instead of on every pop. |
 
 Rebuild cached configuration and restart long-running workers after changing settings.
 
