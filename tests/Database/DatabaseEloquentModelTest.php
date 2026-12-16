@@ -241,7 +241,7 @@ class DatabaseEloquentModelTest extends TestCase
         $this->assertSame('second', $actual[7]->name);
     }
 
-    public function testScalarBatchHydrationFallsBackForCustomInitializationAndRetrievedListeners()
+    public function testTemplateHydrationFallsBackOnlyForCustomInitialization()
     {
         $rows = [['id' => 1], ['id' => 2]];
         $custom = new class extends Model
@@ -260,14 +260,27 @@ class DatabaseEloquentModelTest extends TestCase
         };
 
         $this->assertNull(Model::hydrateScalarBatch($custom, $rows));
-        $this->assertNull(Model::hydrateScalarBatch($cast, $rows));
-        $this->assertNull(Model::hydrateScalarBatch($plain, [['id' => new stdClass], ['id' => 2]]));
+
+        // Casts and row values play no part in how a model is initialized.
+        $this->assertEquals(
+            array_map(fn ($row) => $cast->newFromBuilder($row), $rows),
+            Model::hydrateScalarBatch($cast, $rows)
+        );
+
+        $value = new stdClass;
+        $models = Model::hydrateScalarBatch($plain, [['id' => $value], ['id' => 2]]);
+        $this->assertSame($value, $models[0]->getAttributes()['id']);
+        $this->assertSame($value, $models[0]->getRawOriginal('id'));
 
         $dispatcher = new EventDispatcher;
         Model::setEventDispatcher($dispatcher);
-        $dispatcher->listen('eloquent.retrieved: '.$plain::class, fn () => null);
+        $seen = [];
+        $dispatcher->listen('eloquent.retrieved: '.$plain::class, function ($model) use (&$seen) {
+            $seen[] = $model->id;
+        });
 
-        $this->assertNull(Model::hydrateScalarBatch($plain, $rows));
+        $this->assertCount(2, Model::hydrateScalarBatch($plain, $rows));
+        $this->assertSame([1, 2], $seen);
     }
 
     public function testScalarBatchHydrationPreservesDeferredRetrievedEvents()
@@ -824,7 +837,11 @@ class DatabaseEloquentModelTest extends TestCase
                 public $timestamps = false;
             };
             $withCustomCast->mergeCasts(['title' => EloquentModelScalarCustomCast::class]);
-            $this->assertNull(Model::hydrateScalarBatch($withCustomCast, $rows));
+            $this->assertEquals(
+                array_map(fn ($row) => $withCustomCast->newFromBuilder($row), $rows),
+                $hydrated = Model::hydrateScalarBatch($withCustomCast, $rows)
+            );
+            $this->assertSame('cast:world', $hydrated[1]->title);
             $withCustomCast->setRawAttributes($rows[0]);
             $this->assertSame('cast:hello', $withCustomCast->title);
             $this->assertSame('cast:hello', $withCustomCast->toArray()['title']);
@@ -836,7 +853,10 @@ class DatabaseEloquentModelTest extends TestCase
                     public $timestamps = false;
                 };
                 $m->mergeCasts(['score' => $unsupported]);
-                $this->assertNull(Model::hydrateScalarBatch($m, $rows));
+                $this->assertEquals(
+                    array_map(fn ($row) => $m->newFromBuilder($row), $rows),
+                    Model::hydrateScalarBatch($m, $rows)
+                );
             }
 
             // Legacy get*Attribute accessor and PHP 8 Attribute accessor must still run.
@@ -895,16 +915,16 @@ class DatabaseEloquentModelTest extends TestCase
                     return ((float) $value) * 2.0;
                 }
             };
-            $this->assertNull(Model::hydrateScalarBatch($customFloat, $rows));
+            $this->assertSame(40.0, Model::hydrateScalarBatch($customFloat, $rows)[1]->score);
             $customFloat->setRawAttributes($rows[0]);
             $this->assertSame(20.0, $customFloat->score);
             $this->assertSame(20.0, $customFloat->toArray()['score']);
 
-            // Custom trait with initialize* hook must fall back on scalar batch hydration.
+            // Custom trait with initialize* hook must fall back on template hydration.
             $withInitTrait = new EloquentModelScalarTestWithInitTrait;
             $this->assertNull(Model::hydrateScalarBatch($withInitTrait, $rows));
 
-            // Observer / retrieved listener must disable scalar batch hydration and still receive events.
+            // Observers / retrieved listeners must still receive every hydrated model.
             $observed = new class extends Model
             {
                 use HasFactory, SoftDeletes;
@@ -917,9 +937,10 @@ class DatabaseEloquentModelTest extends TestCase
             $events->listen('eloquent.retrieved: '.$observed::class, function ($model) use (&$retrievedIds) {
                 $retrievedIds[] = $model->id;
             });
-            $this->assertNull(Model::hydrateScalarBatch($observed, $rows));
-            $this->assertSame([1, 2], $observed->newQuery()->hydrate($rows)->modelKeys());
+            $this->assertCount(2, Model::hydrateScalarBatch($observed, $rows));
             $this->assertSame([1, 2], $retrievedIds);
+            $this->assertSame([1, 2], $observed->newQuery()->hydrate($rows)->modelKeys());
+            $this->assertSame([1, 2, 1, 2], $retrievedIds);
 
             // PHP 8.4 property hooks must disable scalar hydration and scalar serialization.
             if (PHP_VERSION_ID >= 80400) {

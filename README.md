@@ -110,13 +110,36 @@ FASTLARA_OCTANE_DIRECT=1
 
 | Setting | Description |
 | --- | --- |
-| `FASTLARA_HYDRATION=scalar` | Automatically accelerates eligible Eloquent model and relationship hydration. Results remain full Eloquent models. |
+| `FASTLARA_HYDRATION=scalar` | Also loads eligible `belongsTo` relationships and pagination counts with one rewritten SQL query. Results remain full Eloquent models. |
 | `FASTLARA_PREPARED_READS=1` | Reuses up to 16 native prepared statements per eligible MySQL connection, with fresh execution and bindings on every read. |
 | `FASTLARA_OCTANE_DIRECT=1` | Runs FrankenPHP directly without the resident Artisan supervisor when supported. |
 
-Scalar hydration learns supported relationships automatically, without per-model or per-relation configuration. Unsupported operations use Laravel's ordinary execution path.
+`FASTLARA_HYDRATION` has three values:
 
-Object hydration is the default and can be explicitly selected with `FASTLARA_HYDRATION=object`. Prepared reads and direct mode are disabled by default. The narrower `FASTLARA_JOIN_STATEMENTS=1` option enables prepared statement reuse only for eligible scalar JOIN reads.
+| Value | Model hydration | Rewritten SQL |
+| --- | --- | --- |
+| `object` (default) | Rows are cloned from one initialized model per result | No |
+| `scalar` | Same as `object` | Joined `belongsTo` eager loads and pagination counts |
+| `off` | Laravel's `newFromBuilder()` for every row | No |
+
+Template hydration is on by default because it produces the same models as Laravel does. Instead of running the constructor for every row, the query builds one model the normal way and clones it for each row, including single rows from `find()` and `first()`. Casts, a `casts()` method, accessors, mutators, scopes, `booted()` hooks, soft deletes, UUID keys, base model classes and `retrieved` listeners all keep working. A model is hydrated the Laravel way when it overrides `__construct`, `newInstance`, `newFromBuilder`, `fill`, `setRawAttributes`, `setConnection`, `setTable` or `mergeCasts`, defines `__clone`, or uses a trait with its own `initialize` method.
+
+Scalar mode changes the SQL that is sent, so it stays opt-in. It learns supported relationships automatically, without per-model or per-relation configuration. Unsupported operations use Laravel's ordinary execution path. If the database rejects the joined statement, or returns keys that are not native integers, the relationship goes back to the ordinary queries for the rest of the process. Deadlocks and lost connections are reported as usual and are never retried through the ordinary queries.
+
+The hydration mode is read from `database.eloquent_hydration` once per application instance, which under Octane means once per request. If you change it at runtime, call `Illuminate\Database\Eloquent\Builder::flushHydrationMode()` afterwards.
+
+Prepared reads and direct mode are disabled by default. The narrower `FASTLARA_JOIN_STATEMENTS=1` option enables prepared statement reuse only for eligible scalar JOIN reads.
+
+Database fast paths can also be set per connection in `config/database.php`. A connection key always takes precedence over the environment variable, and it keeps working with `php artisan config:cache`, where `.env` is no longer read at runtime:
+
+| Connection key | Drivers | Description |
+| --- | --- | --- |
+| `prepared_reads` | MySQL, SQLite | Same as `FASTLARA_PREPARED_READS`. MySQL also needs `PDO::ATTR_EMULATE_PREPARES => false` in `options`. |
+| `join_statements` | MySQL, SQLite | Same as `FASTLARA_JOIN_STATEMENTS`. |
+| `prepared_reads_limit` | MySQL, SQLite | Cached statements per connection, default `16`. Each one holds a server-side statement, counted against MySQL's `max_prepared_stmt_count`. If that limit is hit, the cache is cleared and the statement is prepared again once. |
+| `single_round_trip_reads` | PostgreSQL, MySQL | Sends eligible `select` queries outside transactions in one round trip instead of prepare, execute and close. PostgreSQL also reads `FASTLARA_PG_SINGLE_READS`. On MySQL it only applies when `options` disable emulated prepares and `charset` is set; the charset is then added to the DSN so the client escapes values with the connection charset. |
+
+The cache of prepared reads is kept across inserts, updates, deletes and transactions. It is cleared by `unprepared()`, by `statement()` and `affectingStatement()` calls that are not plain DML (for example DDL or `SET`), by reconnects, and when attributes of a PDO handed out by `getPdo()` are changed. To skip the extra `use` query after a MySQL connection is opened, set the existing `use_db_after_connecting` key to `false`; the database is already selected through the DSN.
 
 Rebuild cached configuration and restart long-running workers after changing settings.
 

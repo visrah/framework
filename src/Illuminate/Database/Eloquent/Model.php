@@ -337,6 +337,20 @@ abstract class Model implements Arrayable, ArrayAccess, CanBeEscapedWhenCastToSt
     const UPDATED_AT = 'updated_at';
 
     /**
+     * The initialized model each retrieved row of a class is cloned from.
+     *
+     * @var array<class-string, \Illuminate\Database\Eloquent\Model>
+     */
+    private static array $hydrationTemplates = [];
+
+    /**
+     * Whether the models of a class can be hydrated from a template.
+     *
+     * @var array<class-string, bool>
+     */
+    private static array $templateHydratable = [];
+
+    /**
      * Create a new Eloquent model instance.
      *
      * @param  array<string, mixed>  $attributes
@@ -393,50 +407,108 @@ abstract class Model implements Arrayable, ArrayAccess, CanBeEscapedWhenCastToSt
             return true;
         }
 
-        $plain = self::supportsScalarBatchHydration($class);
+        $plain = isset(static::$traitInitializers[$class]);
+        $configuration = [
+            Table::class, Connection::class, WithoutIncrementing::class, Refreshes::class, WithoutTimestamps::class,
+            Attributes\DateFormat::class, Attributes\Appends::class, Attributes\Touches::class,
+            Attributes\Hidden::class, Attributes\Visible::class, Attributes\Fillable::class,
+            Attributes\Guarded::class, Attributes\Unguarded::class,
+        ];
 
         if ($plain) {
-            $defaults = (new ReflectionClass($class))->getDefaultProperties();
-
-            // Supported scalar cast declarations already have the normalized
-            // representation of initializeHasAttributes.
-            foreach (['appends', 'touches', 'hidden', 'visible', 'fillable',
-                'classCastCache', 'attributeCastCache'] as $property) {
-                if (($defaults[$property] ?? null) !== []) {
+            // Every step of the constructor must be the framework's own, with no
+            // class attribute to apply and nothing to add from casts().
+            foreach ([
+                '__construct', 'bootIfNotBooted', 'initializeTraits', 'initializeModelAttributes',
+                'mergeDefaultAttributes', 'syncOriginal', 'getAttributes', 'mergeAttributesFromCachedCasts',
+                'fill', 'totallyGuarded', 'fillableFromArray', 'getFillable', 'getGuarded', 'casts',
+                'ensureCastsAreStringValues', 'resolveClassAttribute', 'mergeAppends', 'mergeHidden',
+                'mergeVisible', 'mergeFillable',
+            ] as $method) {
+                if ((new ReflectionMethod($class, $method))->getDeclaringClass()->getName() !== self::class) {
                     $plain = false;
 
                     break;
                 }
             }
+        }
 
-            $plain = $plain && isset($defaults['attributes']) && is_array($defaults['attributes']) &&
+        if ($plain) {
+            foreach (static::$traitInitializers[$class] as $initializer) {
+                if (! in_array($initializer, [
+                    'initializeHasAttributes', 'initializeHasRelationships', 'initializeHasTimestamps',
+                    'initializeHidesAttributes', 'initializeGuardsAttributes',
+                ], true) || ! str_starts_with(
+                    (string) (new ReflectionMethod($class, $initializer))->getFileName(), __DIR__.DIRECTORY_SEPARATOR
+                )) {
+                    $plain = false;
+
+                    break;
+                }
+            }
+        }
+
+        if ($plain) {
+            $declared = self::declaredAttributeNames($class);
+            $plain = ! in_array(Concerns\HasDefaultAttributes::class, class_uses_recursive($class), true);
+
+            foreach ($configuration as $attribute) {
+                if (isset($declared[strtolower($attribute)])) {
+                    $plain = false;
+
+                    break;
+                }
+            }
+        }
+
+        if ($plain) {
+            $reflection = new ReflectionClass($class);
+            $defaults = $reflection->getDefaultProperties();
+
+            // initializeHasAttributes() leaves a cast map of plain strings as it is.
+            $plain = is_array($defaults['casts'] ?? null) && ($defaults['classCastCache'] ?? null) === [] &&
+                ($defaults['attributeCastCache'] ?? null) === [] &&
+                isset($defaults['attributes']) && is_array($defaults['attributes']) &&
+                is_array($defaults['fillable'] ?? null) && is_array($defaults['guarded'] ?? null) &&
                 array_key_exists('table', $defaults) && array_key_exists('connection', $defaults) &&
                 array_key_exists('dateFormat', $defaults) && array_key_exists('primaryKey', $defaults) &&
                 array_key_exists('keyType', $defaults) && array_key_exists('timestamps', $defaults) &&
-                array_key_exists('incrementing', $defaults) && array_key_exists('refreshes', $defaults) &&
-                is_array($defaults['guarded'] ?? null) &&
-                isset(static::$traitInitializers[$class]) &&
-                array_diff(static::$traitInitializers[$class] ?? [], [
-                    'initializeHasAttributes', 'initializeHasRelationships', 'initializeHasTimestamps',
-                    'initializeHidesAttributes', 'initializeGuardsAttributes',
-                ]) === [];
+                array_key_exists('incrementing', $defaults) && array_key_exists('refreshes', $defaults);
+
+            if ($plain) {
+                foreach ($defaults['casts'] as $key => $cast) {
+                    if (! is_string($key) || ! is_string($cast)) {
+                        $plain = false;
+
+                        break;
+                    }
+                }
+            }
+
+            if ($plain && PHP_VERSION_ID >= 80400) {
+                foreach ($reflection->getProperties() as $property) {
+                    if (! $property->isStatic() && $property->getHooks() !== []) {
+                        $plain = false;
+
+                        break;
+                    }
+                }
+            }
         }
 
-        if (count($plans) < 256) {
-            $plans[$class] = $plain ? [
-                'initializers' => static::$traitInitializers[$class],
-                'defaultsKey' => $class.'@defaults',
-                'overridesKey' => $class.'@overrides',
-                'attributes' => array_map(static fn ($key) => $class.'@'.$key, [
-                    Table::class.'@', Connection::class.'@name', WithoutIncrementing::class.'@',
-                    Refreshes::class.'@columns', WithoutTimestamps::class.'@',
-                    Attributes\DateFormat::class.'@format', Attributes\Appends::class.'@columns',
-                    Attributes\Touches::class.'@relations', Attributes\Hidden::class.'@columns',
-                    Attributes\Visible::class.'@columns', Attributes\Fillable::class.'@columns',
-                    Attributes\Guarded::class.'@columns', Attributes\Unguarded::class.'@',
-                ]),
-            ] : false;
-        }
+        $plans[$class] = $plain ? [
+            'initializers' => static::$traitInitializers[$class],
+            'defaultsKey' => $class.'@defaults',
+            'overridesKey' => $class.'@overrides',
+            'attributes' => array_map(static fn ($key) => $class.'@'.$key, [
+                Table::class.'@', Connection::class.'@name', WithoutIncrementing::class.'@',
+                Refreshes::class.'@columns', WithoutTimestamps::class.'@',
+                Attributes\DateFormat::class.'@format', Attributes\Appends::class.'@columns',
+                Attributes\Touches::class.'@relations', Attributes\Hidden::class.'@columns',
+                Attributes\Visible::class.'@columns', Attributes\Fillable::class.'@columns',
+                Attributes\Guarded::class.'@columns', Attributes\Unguarded::class.'@',
+            ]),
+        ] : false;
 
         return false;
     }
@@ -633,9 +705,7 @@ abstract class Model implements Arrayable, ArrayAccess, CanBeEscapedWhenCastToSt
                 }
             }
 
-            if (isset($keys[$class]) || count($keys) < 256) {
-                $keys[$class][$initializer] = $classKeys;
-            }
+            $keys[$class][$initializer] = $classKeys;
         } else {
             $classKeys = $keys[$class][$initializer];
         }
@@ -706,6 +776,9 @@ abstract class Model implements Arrayable, ArrayAccess, CanBeEscapedWhenCastToSt
         static::$bootedCallbacks = [];
         static::$classAttributes = [];
         static::$globalScopes = [];
+
+        self::flushHydrationTemplates();
+        Builder::flushHydrationMode();
     }
 
     /**
@@ -950,9 +1023,7 @@ abstract class Model implements Arrayable, ArrayAccess, CanBeEscapedWhenCastToSt
             }
         }
 
-        if (count($standard) < 256) {
-            $standard[$class] = $result;
-        }
+        $standard[$class] = $result;
 
         return $result;
     }
@@ -1046,8 +1117,9 @@ abstract class Model implements Arrayable, ArrayAccess, CanBeEscapedWhenCastToSt
     }
 
     /**
-     * Hydrate scalar rows from a fresh, batch-local model template when initialization
-     * has no application-specific hooks. Each row still receives its own model.
+     * Hydrate rows by cloning a model template when creating each model through
+     * newFromBuilder() would only repeat the same initialization. Returns null
+     * when the model customizes that initialization.
      *
      * @return array<array-key, \Illuminate\Database\Eloquent\Model>|null
      *
@@ -1055,7 +1127,7 @@ abstract class Model implements Arrayable, ArrayAccess, CanBeEscapedWhenCastToSt
      */
     public static function hydrateScalarBatch(self $instance, array $items): ?array
     {
-        return self::hydrateScalarRows($instance, $items);
+        return self::hydrateFromTemplate($instance, $items);
     }
 
     /**
@@ -1069,76 +1141,176 @@ abstract class Model implements Arrayable, ArrayAccess, CanBeEscapedWhenCastToSt
      */
     public static function hydrateScalarJoinedBatch(self $instance, array $items, array $columns, int $offset): ?array
     {
-        return self::hydrateScalarRows($instance, $items, $columns, $offset);
+        return self::hydrateFromTemplate($instance, $items, $columns, $offset);
     }
 
     /**
      * @param  list<string>|null  $columns
      * @return array<array-key, \Illuminate\Database\Eloquent\Model>|null
      */
-    private static function hydrateScalarRows(self $instance, array $items, ?array $columns = null, int $offset = 0): ?array
+    private static function hydrateFromTemplate(self $instance, array $items, ?array $columns = null, int $offset = 0): ?array
     {
-        if (count($items) < 2 || ! self::canUseScalarBatchHydration($instance)) {
-            return null;
-        }
-
-        $length = $columns === null ? 0 : count($columns);
-
-        foreach ($items as $item) {
-            if (! is_array($item) && ! $item instanceof \stdClass) {
-                return null;
-            }
-
-            if ($columns === null) {
-                foreach ($item as $value) {
-                    if ($value !== null && ! is_scalar($value)) {
-                        return null;
-                    }
-                }
-            } else {
-                if (! is_array($item) || ! array_is_list($item) || count($item) < $offset + $length) {
-                    return null;
-                }
-
-                for ($index = $offset; $index < $offset + $length; $index++) {
-                    if ($item[$index] !== null && ! is_scalar($item[$index])) {
-                        return null;
-                    }
-                }
-            }
-        }
-
-        $template = $instance->newInstance([], true);
-
-        if (! self::hasSupportedScalarCasts($template->casts) || $template->dispatchesEvents !== [] ||
-            $template->classCastCache !== [] || $template->attributeCastCache !== [] ||
-            $template->relations !== []) {
+        if ($items === [] || ($template = self::hydrationTemplateFor($instance)) === null) {
             return null;
         }
 
         $dispatcher = $instance::getEventDispatcher();
         $skipRetrieved = $dispatcher === null ||
-            (! $template instanceof ShouldBroadcast && $dispatcher::class === Dispatcher::class &&
+            (! isset($template->dispatchesEvents['retrieved']) && ! $template instanceof ShouldBroadcast &&
+                $dispatcher::class === Dispatcher::class &&
                 $dispatcher->canSkipUnobservedEvent('eloquent.retrieved: '.$instance::class));
-        $preventsLazyLoading = self::preventsLazyLoading();
+
+        // As in Builder::hydrate(), a single row keeps the model's own lazy loading setting.
+        $multiple = count($items) > 1;
+        $preventsLazyLoading = $multiple && self::preventsLazyLoading();
+        $length = $columns === null ? 0 : count($columns);
         $models = [];
 
         foreach ($items as $key => $item) {
             $model = clone $template;
-            $model->attributes = $columns === null
+            $model->attributes = $model->original = $columns === null
                 ? (array) $item
                 : array_combine($columns, array_slice($item, $offset, $length));
-            $model->original = $model->attributes;
 
             if (! $skipRetrieved) {
                 $model->fireModelEvent('retrieved', false);
             }
 
-            $model->preventsLazyLoading = $skipRetrieved ? $preventsLazyLoading : self::preventsLazyLoading();
+            if ($multiple) {
+                $model->preventsLazyLoading = $skipRetrieved ? $preventsLazyLoading : self::preventsLazyLoading();
+            }
+
             $models[$key] = $model;
         }
 
         return $models;
+    }
+
+    /**
+     * Get the model every row of a result is cloned from: the model that
+     * newFromBuilder() would produce before it receives a row's attributes.
+     */
+    private static function hydrationTemplateFor(self $instance): ?self
+    {
+        $class = $instance::class;
+
+        if (! (self::$templateHydratable[$class] ?? self::supportsTemplateHydration($class))) {
+            return null;
+        }
+
+        $connection = $instance->getConnectionName();
+        $table = $instance->getTable();
+        $template = self::$hydrationTemplates[$class] ?? null;
+
+        // The connection, table and casts are all that newInstance() carries over
+        // from the model being queried. Everything else comes from the class.
+        if ($template !== null && $template->connection === $connection &&
+            $template->table === $table && $template->casts === $instance->casts) {
+            return $template;
+        }
+
+        $template = $instance->newInstance([], true);
+
+        if ($template::class !== $class || ! $template->exists ||
+            $template->connection !== $connection || $template->table !== $table ||
+            $template->relations !== [] || $template->classCastCache !== [] ||
+            $template->attributeCastCache !== [] || self::holdsObject((array) $template)) {
+            self::$templateHydratable[$class] = false;
+
+            return null;
+        }
+
+        if ($template->casts === $instance->casts) {
+            self::$hydrationTemplates[$class] = $template;
+        }
+
+        return $template;
+    }
+
+    /**
+     * Determine whether creating a model for a retrieved row runs only the
+     * framework's own initialization, so that a clone is indistinguishable.
+     * Accessors, casts, scopes, relations and events do not matter here.
+     *
+     * @param  class-string<\Illuminate\Database\Eloquent\Model>  $class
+     */
+    private static function supportsTemplateHydration(string $class): bool
+    {
+        if (! isset(static::$booted[$class], static::$traitInitializers[$class])) {
+            return false;
+        }
+
+        $result = ! method_exists($class, '__clone');
+
+        if ($result) {
+            foreach ([
+                '__construct', 'newInstance', 'newFromBuilder', 'setRawAttributes', 'setConnection', 'setTable',
+                'mergeCasts', 'fill', 'syncOriginal', 'getAttributes', 'mergeAttributesFromCachedCasts',
+                'bootIfNotBooted', 'initializeTraits', 'initializeModelAttributes', 'mergeDefaultAttributes',
+                'ensureCastsAreStringValues', 'fireModelEvent', 'fireCustomModelEvent', 'filterModelEventResults',
+            ] as $method) {
+                if ((new ReflectionMethod($class, $method))->getDeclaringClass()->getName() !== self::class) {
+                    $result = false;
+
+                    break;
+                }
+            }
+        }
+
+        if ($result) {
+            // Only the framework's own initializers are known to leave nothing
+            // behind that two models could not share.
+            foreach (static::$traitInitializers[$class] as $initializer) {
+                if (! in_array($initializer, [
+                    'initializeHasAttributes', 'initializeHasRelationships', 'initializeHasTimestamps',
+                    'initializeHidesAttributes', 'initializeGuardsAttributes', 'initializeSoftDeletes',
+                    'initializeHasUniqueStringIds',
+                ], true) || ! str_starts_with(
+                    (string) (new ReflectionMethod($class, $initializer))->getFileName(), __DIR__.DIRECTORY_SEPARATOR
+                )) {
+                    $result = false;
+
+                    break;
+                }
+            }
+        }
+
+        if ($result && PHP_VERSION_ID >= 80400) {
+            foreach ((new ReflectionClass($class))->getProperties() as $property) {
+                if (! $property->isStatic() && $property->getHooks() !== []) {
+                    $result = false;
+
+                    break;
+                }
+            }
+        }
+
+        return self::$templateHydratable[$class] = $result;
+    }
+
+    /**
+     * Determine whether a model's state refers to any object a clone would share.
+     */
+    private static function holdsObject(array $values): bool
+    {
+        foreach ($values as $value) {
+            if (is_array($value) ? self::holdsObject($value) : (is_object($value) && ! $value instanceof \UnitEnum)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Forget the cached hydration templates.
+     *
+     * @return void
+     */
+    public static function flushHydrationTemplates()
+    {
+        self::$hydrationTemplates = [];
+        self::$templateHydratable = [];
     }
 
     /**
@@ -1207,27 +1379,11 @@ abstract class Model implements Arrayable, ArrayAccess, CanBeEscapedWhenCastToSt
 
         $class = $first::class;
 
-        if (! self::supportsScalarBatchHydration($class)) {
-            return null;
-        }
-
         $resolvedKey = $key ?? $first->primaryKey;
 
         if (! is_string($resolvedKey) || $resolvedKey === '' || is_numeric($resolvedKey) ||
-            property_exists($class, $resolvedKey)) {
-            return null;
-        }
-
-        if (! isset(static::$mutatorCache[$class])) {
-            $class::cacheMutatedAttributes($first);
-        }
-
-        $mutators = static::$mutatorCache[$class];
-
-        if ($mutators !== [] &&
-            ($mutators === ['use_factory']
-                ? (($resolvedKey[0] === 'u' || $resolvedKey[0] === 'U') && strtolower(str_replace(['_', '-', ' '], '', $resolvedKey)) === 'usefactory')
-                : self::isCachedMutatedAttribute($class, $mutators, $resolvedKey))) {
+            property_exists($class, $resolvedKey) ||
+            ! (self::$directReadKeys[$class][$resolvedKey] ?? $first->resolveDirectReadKey($resolvedKey))) {
             return null;
         }
 
@@ -1436,9 +1592,7 @@ abstract class Model implements Arrayable, ArrayAccess, CanBeEscapedWhenCastToSt
             }
         }
 
-        if (count($supported) < 256) {
-            $supported[$class] = $result;
-        }
+        $supported[$class] = $result;
 
         return $result;
     }
@@ -2151,11 +2305,23 @@ abstract class Model implements Arrayable, ArrayAccess, CanBeEscapedWhenCastToSt
         $dirty = $this->getDirtyForUpdate();
 
         if (count($dirty) > 0) {
+            $attributes = $this->attributes;
+            $original = $this->original;
+
             $this->setKeysForSaveQuery($query)->update($dirty);
 
             $this->refreshSavedAttributes();
 
-            $this->syncChanges();
+            // Nothing has touched the model since the dirty attributes were
+            // collected, so collecting them again would give the same list.
+            if ($this->attributes === $attributes && $this->original === $original &&
+                $this->classCastCache === [] && $this->attributeCastCache === [] &&
+                self::usesStandardDirtyChecks(static::class)) {
+                $this->changes = $dirty;
+                $this->previous = array_intersect_key($original, $dirty);
+            } else {
+                $this->syncChanges();
+            }
 
             $this->fireModelEvent('updated', false);
         }
@@ -2826,9 +2992,7 @@ abstract class Model implements Arrayable, ArrayAccess, CanBeEscapedWhenCastToSt
             $standard = $this->usesStandardScalarSerialization() &&
                 $this->usesStandardArrayRecursion() && static::$ignoreTimestampsOn === [];
 
-            if (count($batch['classes']) < 256) {
-                $batch['classes'][$class] = $standard;
-            }
+            $batch['classes'][$class] = $standard;
         }
 
         return $standard &&
@@ -2858,9 +3022,7 @@ abstract class Model implements Arrayable, ArrayAccess, CanBeEscapedWhenCastToSt
             }
         }
 
-        if (count($standard) < 256) {
-            $standard[$class] = $result;
-        }
+        $standard[$class] = $result;
 
         return $result;
     }
@@ -3541,9 +3703,7 @@ abstract class Model implements Arrayable, ArrayAccess, CanBeEscapedWhenCastToSt
             }
         } while ($reflection = $reflection->getParentClass());
 
-        if (count($declared) < 256) {
-            $declared[$class] = $names;
-        }
+        $declared[$class] = $names;
 
         return $names;
     }

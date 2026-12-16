@@ -529,6 +529,12 @@ class Builder implements BuilderContract
     public function hydrate(array $items)
     {
         $instance = $this->newModelInstance();
+
+        if ($items !== [] && self::hydrationMode() !== 'off' &&
+            ($models = Model::hydrateScalarBatch($instance, $items)) !== null) {
+            return $instance->newCollection($models);
+        }
+
         $multiple = count($items) > 1;
 
         if (! $multiple) {
@@ -537,11 +543,6 @@ class Builder implements BuilderContract
             }
 
             return $instance->newCollection([]);
-        }
-
-        if ($this->usesScalarHydration() &&
-            ($models = Model::hydrateScalarBatch($instance, $items)) !== null) {
-            return $instance->newCollection($models);
         }
 
         return $instance->newCollection(array_map(function ($item) use ($instance) {

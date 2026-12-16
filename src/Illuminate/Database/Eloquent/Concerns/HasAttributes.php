@@ -379,9 +379,7 @@ trait HasAttributes
 
             $map = [$mutators, $normalized];
 
-            if (count($lookup) < 256 || isset($lookup[$class])) {
-                $lookup[$class] = $map;
-            }
+            $lookup[$class] = $map;
         }
 
         return isset($map[1][strtolower(str_replace(['_', '-', ' '], '', $key))]);
@@ -455,6 +453,7 @@ trait HasAttributes
 
         $scalarCasts = [];
         $dateCasts = [];
+        $dayCasts = [];
 
         if ($this->casts !== []) {
             $plan = $batch['castPlans'][$class] ?? null;
@@ -464,7 +463,7 @@ trait HasAttributes
                     return null;
                 }
 
-                [, $scalarCasts, $dateCasts] = $plan;
+                [, $scalarCasts, $dateCasts, $dayCasts] = $plan;
             } else {
                 $valid = true;
 
@@ -484,6 +483,8 @@ trait HasAttributes
 
                     if ($castType === 'datetime' || $castType === 'immutable_datetime') {
                         $dateCasts[] = $castKey;
+                    } elseif ($castType === 'date' || $castType === 'immutable_date') {
+                        $dayCasts[$castKey] = true;
                     } elseif ($castType === 'int' || $castType === 'integer') {
                         $scalarCasts[$castKey] = 'i';
                     } elseif ($castType === 'bool' || $castType === 'boolean') {
@@ -499,10 +500,10 @@ trait HasAttributes
                     }
                 }
 
-                if ($batch !== null && count($batch['castPlans']) < 256) {
+                if ($batch !== null) {
                     $batch['castPlans'][$class] = $valid
-                        ? [$this->casts, $scalarCasts, $dateCasts]
-                        : [$this->casts, false, []];
+                        ? [$this->casts, $scalarCasts, $dateCasts, $dayCasts]
+                        : [$this->casts, false, [], []];
                 }
 
                 if (! $valid) {
@@ -521,9 +522,7 @@ trait HasAttributes
             if ($dates === null) {
                 $dates = [static::CREATED_AT, static::UPDATED_AT];
 
-                if (count($batch['dateColumns']) < 256) {
-                    $batch['dateColumns'][$class] = $dates;
-                }
+                $batch['dateColumns'][$class] = $dates;
             }
         }
 
@@ -535,7 +534,16 @@ trait HasAttributes
             }
         }
 
-        if ($dates !== [] && ($attributes = $this->serializeCanonicalDateBatch($attributes, $dates, $batch)) === null) {
+        // A date cast keeps only the day, whether or not the column is also a timestamp.
+        if ($dayCasts !== []) {
+            foreach ($dayCasts as $castKey => $_) {
+                if (isset($attributes[$castKey]) && ! in_array($castKey, $dates, true)) {
+                    $dates[] = $castKey;
+                }
+            }
+        }
+
+        if ($dates !== [] && ($attributes = $this->serializeCanonicalDateBatch($attributes, $dates, $batch, $dayCasts)) === null) {
             return null;
         }
 
@@ -674,9 +682,7 @@ trait HasAttributes
             }
         }
 
-        if (count($standard) < 256) {
-            $standard[$class] = $result;
-        }
+        $standard[$class] = $result;
 
         return $result;
     }
@@ -708,9 +714,7 @@ trait HasAttributes
             }
         }
 
-        if (count($standard) < 256) {
-            $standard[$class] = $result;
-        }
+        $standard[$class] = $result;
 
         return $result;
     }
@@ -748,7 +752,7 @@ trait HasAttributes
      * @param  array<string, mixed>|null  $batch
      * @return array<string, mixed>|null
      */
-    private function serializeCanonicalDateBatch(array $attributes, array $dates, ?array &$batch = null): ?array
+    private function serializeCanonicalDateBatch(array $attributes, array $dates, ?array &$batch = null, array $dayKeys = []): ?array
     {
         if ($batch === null && ! $this->usesStandardBatchDateSerialization()) {
             return null;
@@ -760,7 +764,7 @@ trait HasAttributes
 
         // The common created/updated pair often has the same already
         // serialized value. Reuse the batch's verified format and date.
-        if ($batch !== null && count($dates) === 2 && isset($dates[0], $dates[1]) &&
+        if ($batch !== null && $dayKeys === [] && count($dates) === 2 && isset($dates[0], $dates[1]) &&
             is_string($dates[0]) && is_string($dates[1]) && $dates[0] !== $dates[1] &&
             isset($attributes[$dates[0]], $attributes[$dates[1]]) &&
             is_string($attributes[$dates[0]]) && $attributes[$dates[0]] === $attributes[$dates[1]] &&
@@ -776,6 +780,7 @@ trait HasAttributes
         }
 
         $serializedDates = [];
+        $serializedDays = [];
         $previousValue = null;
         $previousSerialized = null;
 
@@ -790,6 +795,23 @@ trait HasAttributes
             }
 
             $value = $attributes[$key];
+
+            if (isset($dayKeys[$key])) {
+                if (($serialized = $this->canonicalDayString($value)) === null) {
+                    return null;
+                }
+
+                // A ten character day is read without the connection's date format.
+                // Any other accepted value must also pass the format check below.
+                if (strlen($value) === 10) {
+                    $serializedDays[$key] = $serialized;
+                } else {
+                    $serializedDates[$key] = $serialized;
+                }
+
+                continue;
+            }
+
             if ($value === $previousValue) {
                 $serialized = $previousSerialized;
             } elseif ($batch !== null && is_string($value)) {
@@ -815,6 +837,10 @@ trait HasAttributes
             $previousSerialized = $serialized;
         }
 
+        foreach ($serializedDays as $key => $serialized) {
+            $attributes[$key] = $serialized;
+        }
+
         if ($serializedDates === []) {
             return $attributes;
         }
@@ -826,9 +852,7 @@ trait HasAttributes
             if ($canonicalFormat === null) {
                 $canonicalFormat = $this->hasCanonicalDateFormat();
 
-                if (count($batch['formats']) < 256) {
-                    $batch['formats'][$formatKey] = $canonicalFormat;
-                }
+                $batch['formats'][$formatKey] = $canonicalFormat;
             }
         } else {
             $canonicalFormat = $this->hasCanonicalDateFormat();
@@ -929,9 +953,7 @@ trait HasAttributes
             }
         }
 
-        if (count($standard) < 256) {
-            $standard[$class] = $result;
-        }
+        $standard[$class] = $result;
 
         return $result;
     }
@@ -953,6 +975,31 @@ trait HasAttributes
         }
 
         return null;
+    }
+
+    /**
+     * Format the start of the day of a canonical UTC date or timestamp, as a
+     * date cast serializes it, without allocating a date object.
+     *
+     * @param  mixed  $value
+     */
+    private function canonicalDayString($value): ?string
+    {
+        if (! is_string($value)) {
+            return null;
+        }
+
+        if (strlen($value) === 10) {
+            if (! preg_match('/\A[0-9]{4}-[0-9]{2}-[0-9]{2}\z/', $value) ||
+                ($year = (int) substr($value, 0, 4)) <= 1 || $year >= 9999 ||
+                ! checkdate((int) substr($value, 5, 2), (int) substr($value, 8, 2), $year)) {
+                return null;
+            }
+
+            return $value.'T00:00:00.000000Z';
+        }
+
+        return $this->canonicalDateString($value) === null ? null : substr($value, 0, 10).'T00:00:00.000000Z';
     }
 
     /**
@@ -982,6 +1029,43 @@ trait HasAttributes
     }
 
     /**
+     * Serialize a date or datetime cast of a canonical UTC value exactly as
+     * casting to a date object and serializing it would, or return null.
+     */
+    private function serializeCanonicalCastDate(string $value, bool $day): ?string
+    {
+        $length = strlen($value);
+
+        if ($length === 19) {
+            $serialized = $this->canonicalDateString($value);
+        } elseif ($length === 10) {
+            $serialized = $this->canonicalDayString($value);
+        } elseif ($length === 27 && $value[10] === 'T' && substr($value, 19) === '.000000Z') {
+            // The value was already serialized as one of the model's timestamps.
+            $serialized = $this->canonicalDateString(substr_replace(substr($value, 0, 19), ' ', 10, 1)) === null
+                ? null
+                : $value;
+        } else {
+            return null;
+        }
+
+        if ($serialized === null || ! $this->usesStandardDateSerialization() ||
+            ($length !== 10 && $this->getDateFormat() !== 'Y-m-d H:i:s')) {
+            return null;
+        }
+
+        $factory = Date::getFacadeRoot();
+
+        if (! $factory instanceof DateFactory || $factory::class !== DateFactory::class ||
+            ! $factory->usesDefaultHandler() || date_default_timezone_get() !== 'UTC' ||
+            ! Carbon::canSerializeDatabaseDates()) {
+            return null;
+        }
+
+        return $day ? substr($serialized, 0, 10).'T00:00:00.000000Z' : $serialized;
+    }
+
+    /**
      * Check whether a model uses the standard date conversion and serialization hooks.
      */
     private function usesStandardDateSerialization(): bool
@@ -995,12 +1079,11 @@ trait HasAttributes
         }
 
         $result = (new ReflectionMethod($class, 'asDateTime'))->getDeclaringClass()->getName() === self::class &&
+            (new ReflectionMethod($class, 'asDate'))->getDeclaringClass()->getName() === self::class &&
             (new ReflectionMethod($class, 'isStandardDateFormat'))->getDeclaringClass()->getName() === self::class &&
             (new ReflectionMethod($class, 'serializeDate'))->getDeclaringClass()->getName() === self::class;
 
-        if (count($standard) < 256) {
-            $standard[$class] = $result;
-        }
+        $standard[$class] = $result;
 
         return $result;
     }
@@ -1087,6 +1170,23 @@ trait HasAttributes
                 continue;
             }
 
+            // A canonical UTC date string serializes to a known result. Skip the
+            // intermediate date object when nothing customizes that conversion.
+            if (is_string($attributes[$key]) && is_string($value) &&
+                ($value === 'datetime' || $value === 'immutable_datetime' ||
+                    $value === 'date' || $value === 'immutable_date') &&
+                is_string($key) && ($this->casts[$key] ?? null) === $value &&
+                (static::$castTypeCache[$value] ?? $value) === $value &&
+                in_array($value, static::$primitiveCastTypes, true) &&
+                ($standard ??= $this->usesStandardCastingMethods()) &&
+                ($serialized = $this->serializeCanonicalCastDate(
+                    $attributes[$key], $value === 'date' || $value === 'immutable_date'
+                )) !== null) {
+                $attributes[$key] = $serialized;
+
+                continue;
+            }
+
             // Here we will cast the attribute. Then, if the cast is a date or datetime cast
             // then we will serialize the date for the array. This will convert the dates
             // to strings based on the date format specified for these Eloquent models.
@@ -1166,9 +1266,7 @@ trait HasAttributes
             }
         }
 
-        if (count($standard) < 256) {
-            $standard[$class] = $result;
-        }
+        $standard[$class] = $result;
 
         return $result;
     }
@@ -1306,79 +1404,72 @@ trait HasAttributes
             return;
         }
 
+        // Columns without an accessor are read straight from the attribute array
+        // when the stock read pipeline is in use. Casts, key type and timestamp
+        // settings are always taken from the live instance.
         if (self::class === Model::class && is_string($key) && ! is_numeric($key) &&
             $this->classCastCache === [] && $this->attributeCastCache === [] &&
-            array_key_exists($key, $this->attributes) && self::supportsScalarBatchHydration(static::class)) {
-            if (! isset(static::$mutatorCache[static::class])) {
-                static::cacheMutatedAttributes($this);
-            }
+            array_key_exists($key, $this->attributes) &&
+            (self::$directReadKeys[static::class][$key] ?? $this->resolveDirectReadKey($key))) {
+            $value = $this->attributes[$key];
+            $defaultPrimitiveCasts = static::$primitiveCastTypes === self::$primitiveCastTypes;
 
-            $mutators = static::$mutatorCache[static::class];
+            if (isset($this->casts[$key])) {
+                $castType = $this->casts[$key];
 
-            if ($mutators === [] ||
-                ($mutators === ['use_factory']
-                    ? (($key[0] !== 'u' && $key[0] !== 'U') || strtolower(str_replace(['_', '-', ' '], '', $key)) !== 'usefactory')
-                    : ! self::isCachedMutatedAttribute(static::class, $mutators, $key))) {
-                $value = $this->attributes[$key];
-                $defaultPrimitiveCasts = static::$primitiveCastTypes === self::$primitiveCastTypes;
-
-                if (isset($this->casts[$key])) {
-                    $castType = $this->casts[$key];
-
-                    if (is_string($castType) &&
-                        (! isset(static::$castTypeCache[$castType]) || static::$castTypeCache[$castType] === $castType)) {
-                        if ($value === null) {
-                            if ($defaultPrimitiveCasts
-                                ? match ($castType) {
-                                    'int', 'integer', 'real', 'float', 'double', 'string', 'bool', 'boolean',
-                                    'datetime', 'immutable_datetime', 'date', 'immutable_date' => true,
-                                    default => false,
-                                }
-                                : in_array($castType, static::$primitiveCastTypes, true)) {
-                                return null;
+                if (is_string($castType) &&
+                    (! isset(static::$castTypeCache[$castType]) || static::$castTypeCache[$castType] === $castType)) {
+                    if ($value === null) {
+                        if ($defaultPrimitiveCasts
+                            ? match ($castType) {
+                                'int', 'integer', 'real', 'float', 'double', 'string', 'bool', 'boolean',
+                                'datetime', 'immutable_datetime', 'date', 'immutable_date' => true,
+                                default => false,
                             }
-                        } elseif ($castType === 'int' || $castType === 'integer') {
-                            if (is_scalar($value) && ($defaultPrimitiveCasts || in_array($castType, static::$primitiveCastTypes, true))) {
-                                return (int) $value;
+                            : in_array($castType, static::$primitiveCastTypes, true)) {
+                            return null;
+                        }
+                    } elseif ($castType === 'int' || $castType === 'integer') {
+                        if (is_scalar($value) && ($defaultPrimitiveCasts || in_array($castType, static::$primitiveCastTypes, true))) {
+                            return (int) $value;
+                        }
+                    } elseif ($castType === 'bool' || $castType === 'boolean') {
+                        if (is_scalar($value) && ($defaultPrimitiveCasts || in_array($castType, static::$primitiveCastTypes, true))) {
+                            return (bool) $value;
+                        }
+                    } elseif ($castType === 'string') {
+                        if (is_scalar($value) && ($defaultPrimitiveCasts || in_array($castType, static::$primitiveCastTypes, true))) {
+                            return (string) $value;
+                        }
+                    } elseif ($castType === 'real' || $castType === 'float' || $castType === 'double') {
+                        if ($defaultPrimitiveCasts || in_array($castType, static::$primitiveCastTypes, true)) {
+                            if (is_float($value) || is_int($value)) {
+                                return (float) $value;
                             }
-                        } elseif ($castType === 'bool' || $castType === 'boolean') {
-                            if (is_scalar($value) && ($defaultPrimitiveCasts || in_array($castType, static::$primitiveCastTypes, true))) {
-                                return (bool) $value;
-                            }
-                        } elseif ($castType === 'string') {
-                            if (is_scalar($value) && ($defaultPrimitiveCasts || in_array($castType, static::$primitiveCastTypes, true))) {
-                                return (string) $value;
-                            }
-                        } elseif ($castType === 'real' || $castType === 'float' || $castType === 'double') {
-                            if ($defaultPrimitiveCasts || in_array($castType, static::$primitiveCastTypes, true)) {
-                                if (is_float($value) || is_int($value)) {
-                                    return (float) $value;
-                                }
 
-                                if (is_string($value)) {
-                                    return match ($value) {
-                                        'Infinity' => INF,
-                                        '-Infinity' => -INF,
-                                        'NaN' => NAN,
-                                        default => (float) $value,
-                                    };
-                                }
+                            if (is_string($value)) {
+                                return match ($value) {
+                                    'Infinity' => INF,
+                                    '-Infinity' => -INF,
+                                    'NaN' => NAN,
+                                    default => (float) $value,
+                                };
                             }
                         }
                     }
-                } elseif ($this->incrementing && $key === $this->primaryKey) {
-                    $type = $this->keyType;
-
-                    if (($type === 'int' || $type === 'integer') &&
-                        (! isset(static::$castTypeCache[$type]) || static::$castTypeCache[$type] === $type) &&
-                        ($defaultPrimitiveCasts || in_array($type, static::$primitiveCastTypes, true)) &&
-                        ($value === null || is_int($value) || is_string($value))) {
-                        return $value === null ? null : (int) $value;
-                    }
-                } elseif ($value === null || ! $this->timestamps ||
-                    ($key != static::CREATED_AT && $key != static::UPDATED_AT)) {
-                    return $value;
                 }
+            } elseif ($this->incrementing && $key === $this->primaryKey) {
+                $type = $this->keyType;
+
+                if (($type === 'int' || $type === 'integer') &&
+                    (! isset(static::$castTypeCache[$type]) || static::$castTypeCache[$type] === $type) &&
+                    ($defaultPrimitiveCasts || in_array($type, static::$primitiveCastTypes, true)) &&
+                    ($value === null || is_int($value) || is_string($value))) {
+                    return $value === null ? null : (int) $value;
+                }
+            } elseif ($value === null || ! $this->timestamps ||
+                ($key != static::CREATED_AT && $key != static::UPDATED_AT)) {
+                return $value;
             }
         }
 
@@ -1399,6 +1490,83 @@ trait HasAttributes
         return $this->isRelation($key) || $this->relationLoaded($key)
             ? $this->getRelationValue($key)
             : $this->throwMissingAttributeExceptionIfApplicable($key);
+    }
+
+    /**
+     * Whether a key of a class is read without an accessor through the stock pipeline.
+     *
+     * @var array<class-string, array<string, bool>>
+     */
+    private static array $directReadKeys = [];
+
+    /**
+     * Decide, once per class and key, whether getAttribute() may bypass the
+     * accessor lookup. The answer depends only on the methods of the class.
+     *
+     * @param  string  $key
+     */
+    private function resolveDirectReadKey($key): bool
+    {
+        $class = static::class;
+
+        $direct = self::usesStandardAttributeReads($class) &&
+            ! $this->hasGetMutator($key) && ! $this->hasAttributeGetMutator($key);
+
+        // Attribute names are normally a small fixed set. Leave unusual,
+        // dynamically aliased result columns uncached instead of growing.
+        if (count(self::$directReadKeys[$class] ?? []) < 1024) {
+            self::$directReadKeys[$class][$key] = $direct;
+        }
+
+        return $direct;
+    }
+
+    /**
+     * Determine whether every method a plain attribute read passes through is
+     * the framework's own. Other overrides on the model do not affect reads.
+     *
+     * @param  class-string  $class
+     */
+    private static function usesStandardAttributeReads(string $class): bool
+    {
+        static $standard = [];
+
+        if (isset($standard[$class])) {
+            return $standard[$class];
+        }
+
+        $result = true;
+
+        foreach ([
+            'getAttributeValue', 'getAttributeFromArray', 'transformModelValue', 'hasAttribute',
+            'hasGetMutator', 'hasAttributeGetMutator', 'hasAttributeMutator',
+            'getAttributes', 'mergeAttributesFromCachedCasts', 'getCasts', 'hasCast', 'getCastType',
+            'castAttribute', 'fromFloat', 'isEncryptedCastable', 'isCustomDateTimeCast',
+            'isImmutableCustomDateTimeCast', 'isDecimalCast', 'getDates', 'getKeyName', 'getKeyType',
+            'getIncrementing', 'usesTimestamps', 'isIgnoringTimestamps', 'getCreatedAtColumn',
+            'getUpdatedAtColumn',
+        ] as $method) {
+            if ((new ReflectionMethod($class, $method))->getDeclaringClass()->getName() !== self::class) {
+                $result = false;
+
+                break;
+            }
+        }
+
+        if ($result && PHP_VERSION_ID >= 80400) {
+            $reflection = new ReflectionClass($class);
+
+            foreach (['attributes', 'casts', 'classCastCache', 'attributeCastCache', 'incrementing',
+                'primaryKey', 'keyType', 'timestamps'] as $property) {
+                if ($reflection->getProperty($property)->getHooks() !== []) {
+                    $result = false;
+
+                    break;
+                }
+            }
+        }
+
+        return $standard[$class] = $result;
     }
 
     /**
@@ -2682,7 +2850,7 @@ trait HasAttributes
 
         $class = static::class;
 
-        if (! isset($standard[$class]) && count($standard) < 256) {
+        if (! isset($standard[$class])) {
             $standard[$class] = $this->usesPlainCastMap();
         }
 
@@ -3261,9 +3429,42 @@ trait HasAttributes
      */
     public function isDirty($attributes = null)
     {
+        // A single attribute is dirty exactly when it is present and differs from
+        // its original value. The other attributes need not be compared for that.
+        if (is_string($attributes) && func_num_args() === 1 && self::usesStandardDirtyChecks(static::class)) {
+            return array_key_exists($attributes, $this->getAttributes()) &&
+                ! $this->originalIsEquivalent($attributes);
+        }
+
         return $this->hasChanges(
             $this->getDirty(), is_array($attributes) ? $attributes : func_get_args()
         );
+    }
+
+    /**
+     * Determine whether the dirty and changed attribute lists are computed by the framework's own methods.
+     *
+     * @param  class-string  $class
+     */
+    private static function usesStandardDirtyChecks(string $class): bool
+    {
+        static $standard = [];
+
+        if (isset($standard[$class])) {
+            return $standard[$class];
+        }
+
+        $result = true;
+
+        foreach (['getDirty', 'getDirtyForUpdate', 'hasChanges', 'syncChanges', 'getRawOriginal'] as $method) {
+            if ((new ReflectionMethod($class, $method))->getDeclaringClass()->getName() !== self::class) {
+                $result = false;
+
+                break;
+            }
+        }
+
+        return $standard[$class] = $result;
     }
 
     /**
@@ -3408,6 +3609,15 @@ trait HasAttributes
         } elseif ($attribute === null) {
             return false;
         } elseif ($this->isDateAttribute($key) || $this->isDateCastableWithCustomFormat($key)) {
+            // Two valid UTC timestamps already in the storage format convert back to
+            // themselves, and they were found to be different strings above.
+            if (is_string($attribute) && is_string($original) &&
+                $this->canonicalDateString($attribute) !== null && $this->canonicalDateString($original) !== null &&
+                $this->usesStandardDateComparison() && self::hasCanonicalDateContext() &&
+                $this->getDateFormat() === 'Y-m-d H:i:s') {
+                return false;
+            }
+
             return $this->fromDateTime($attribute) ===
                 $this->fromDateTime($original);
         } elseif ($this->hasCast($key, ['object', 'collection'])) {
@@ -3443,6 +3653,17 @@ trait HasAttributes
 
         return is_numeric($attribute) && is_numeric($original)
             && strcmp((string) $attribute, (string) $original) === 0;
+    }
+
+    /**
+     * Determine whether stored dates are compared through the framework's own conversion methods.
+     */
+    private function usesStandardDateComparison(): bool
+    {
+        static $standard = [];
+
+        return $standard[static::class] ??= $this->usesStandardDateSerialization() &&
+            (new ReflectionMethod(static::class, 'fromDateTime'))->getDeclaringClass()->getName() === self::class;
     }
 
     /**

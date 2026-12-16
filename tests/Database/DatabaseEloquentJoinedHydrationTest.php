@@ -4,6 +4,7 @@ namespace Illuminate\Tests\Database;
 
 use Illuminate\Config\Repository;
 use Illuminate\Container\Container;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -42,6 +43,7 @@ class DatabaseEloquentJoinedHydrationTest extends TestCase
 
             $connection->flushQueryLog();
             $config->set('database.eloquent_hydration', 'scalar');
+            Builder::flushHydrationMode();
             $query->get();
             $this->assertCount(2, $connection->getQueryLog());
 
@@ -72,8 +74,10 @@ class DatabaseEloquentJoinedHydrationTest extends TestCase
             $connection->table('joined_authors')->insert(['id' => 11, 'name' => 'second author', 'title' => 'related']);
             $connection->table('joined_posts')->where('id', 3)->update(['author_id' => 11]);
             $config->set('database.eloquent_hydration', 'object');
+            Builder::flushHydrationMode();
             $expected = JoinedHydrationPost::with('author')->orderBy('id')->get();
             $config->set('database.eloquent_hydration', 'scalar');
+            Builder::flushHydrationMode();
             $connection->flushQueryLog();
             $actual = JoinedHydrationPost::with('author')->orderBy('id')->get();
             $this->assertCount(1, $connection->getQueryLog());
@@ -105,6 +109,7 @@ class DatabaseEloquentJoinedHydrationTest extends TestCase
             $this->assertSame(2, JoinedHydrationCustomPost::$relationCalls);
 
             $config->set('database.eloquent_hydration', 'object');
+            Builder::flushHydrationMode();
             $connection->flushQueryLog();
             JoinedHydrationPost::with('author')->orderBy('id')->get();
             $this->assertCount(2, $connection->getQueryLog());
@@ -142,6 +147,7 @@ class DatabaseEloquentJoinedHydrationTest extends TestCase
             $this->assertCount(2, $connection->getQueryLog());
 
             $config->set('database.eloquent_hydration', 'scalar');
+            Builder::flushHydrationMode();
             $connection->flushQueryLog();
             // First query in scalar mode discovers the joinable relation; second query runs as a single joined query.
             JoinedHydrationCastPost::with('author')->orderBy('id')->get();

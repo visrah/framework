@@ -90,6 +90,13 @@ class BelongsTo extends Relation
     }
 
     /**
+     * The parent models of the pending eager load and their foreign key values.
+     *
+     * @var array{0: array<array-key, \Illuminate\Database\Eloquent\Model>, 1: array<array-key, mixed>}|null
+     */
+    private ?array $eagerForeignKeys = null;
+
+    /**
      * Determine if the relation can be eager loaded through a join.
      *
      * @internal
@@ -142,6 +149,10 @@ class BelongsTo extends Relation
         $directForeignKeys = $this::class === self::class
             ? Model::extractDirectAttributeValues($models, $this->foreignKey)
             : null;
+
+        // The same parents are matched once the related models are loaded.
+        // Keep their validated keys so the batch is not inspected again.
+        $this->eagerForeignKeys = $directForeignKeys === null ? null : [$models, $directForeignKeys];
 
         // First we need to gather all of the keys from the parent models so we know what
         // to query for via the eager loading query. We will add them to an array then
@@ -217,9 +228,15 @@ class BelongsTo extends Relation
             }
         }
 
-        $directForeignKeys = $isStockBelongsTo
-            ? Model::extractDirectAttributeValues($models, $this->foreignKey)
-            : null;
+        if ($isStockBelongsTo && $this->eagerForeignKeys !== null && $this->eagerForeignKeys[0] === $models) {
+            $directForeignKeys = $this->eagerForeignKeys[1];
+        } else {
+            $directForeignKeys = $isStockBelongsTo
+                ? Model::extractDirectAttributeValues($models, $this->foreignKey)
+                : null;
+        }
+
+        $this->eagerForeignKeys = null;
 
         // Once we have the dictionary constructed, we can loop through all the parents
         // and match back onto their children using these keys of the dictionary and

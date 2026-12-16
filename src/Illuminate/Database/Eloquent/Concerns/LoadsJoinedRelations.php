@@ -4,6 +4,9 @@ namespace Illuminate\Database\Eloquent\Concerns;
 
 use Illuminate\Container\Container;
 use Illuminate\Contracts\Broadcasting\ShouldBroadcast;
+use Illuminate\Contracts\Database\ConcurrencyErrorDetector as ConcurrencyErrorDetectorContract;
+use Illuminate\Contracts\Database\LostConnectionDetector as LostConnectionDetectorContract;
+use Illuminate\Database\ConcurrencyErrorDetector;
 use Illuminate\Database\ConnectionResolver;
 use Illuminate\Database\DatabaseManager;
 use Illuminate\Database\Eloquent\Builder;
@@ -11,6 +14,7 @@ use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\Relation;
+use Illuminate\Database\LostConnectionDetector;
 use Illuminate\Database\MySqlConnection;
 use Illuminate\Database\Query\Builder as QueryBuilder;
 use Illuminate\Database\Query\Grammars\MySqlGrammar;
@@ -20,8 +24,10 @@ use Illuminate\Database\Query\Processors\SQLiteProcessor;
 use Illuminate\Database\QueryException;
 use Illuminate\Database\SQLiteConnection;
 use Illuminate\Support\Env;
+use PDOException;
 use ReflectionClass;
 use ReflectionMethod;
+use WeakReference;
 
 use function array_slice;
 use function count;
@@ -46,19 +52,49 @@ trait LoadsJoinedRelations
      */
     private static array $joinableRelationClasses = [];
 
-    private function hydrationMode(): mixed
+    /**
+     * The hydration mode resolved for the current application container.
+     *
+     * @var array{0: \WeakReference<\Illuminate\Container\Container>, 1: mixed}|null
+     */
+    private static ?array $resolvedHydrationMode = null;
+
+    /**
+     * Resolve the configured hydration mode once per application container.
+     * Octane gives every request its own container, so each request resolves it again.
+     */
+    private static function hydrationMode(): mixed
     {
         $container = Container::getInstance();
+
+        if (self::$resolvedHydrationMode !== null && self::$resolvedHydrationMode[0]->get() === $container) {
+            return self::$resolvedHydrationMode[1];
+        }
+
         $mode = $container->bound('config')
             ? $container->make('config')->get('database.eloquent_hydration')
             : null;
 
-        return $mode ?? Env::get('FASTLARA_HYDRATION', 'object');
+        $mode ??= Env::get('FASTLARA_HYDRATION', 'object');
+
+        self::$resolvedHydrationMode = [WeakReference::create($container), $mode];
+
+        return $mode;
+    }
+
+    /**
+     * Forget the resolved hydration mode so that it is read from the configuration again.
+     *
+     * @return void
+     */
+    public static function flushHydrationMode()
+    {
+        self::$resolvedHydrationMode = null;
     }
 
     private function usesScalarHydration(): bool
     {
-        return $this->hydrationMode() === 'scalar';
+        return self::hydrationMode() === 'scalar';
     }
 
     /**
@@ -203,7 +239,19 @@ trait LoadsJoinedRelations
 
         try {
             $result = $connection->selectWithColumnNames($sql, reusePrepared: $connection->wantsPreparedJoins());
-        } catch (QueryException) {
+        } catch (QueryException $e) {
+            // Running the ordinary queries after a deadlock or a dropped connection
+            // would hide a transaction that the database has already rolled back.
+            if ($this->joinFailureMustSurface($e)) {
+                throw $e;
+            }
+
+            // The rewritten statement itself is not accepted by this database
+            // for this relation. Do not send it again.
+            if ($this->joinFailureIsPermanent($e)) {
+                self::$joinableRelationClasses[$model::class.'.'.$name] = false;
+            }
+
             return null;
         }
 
@@ -212,6 +260,15 @@ trait LoadsJoinedRelations
         }
 
         $rows = $this->splitJoinedRows($result, $key, $foreignKey, $ownerKey, $withTotal, $total);
+
+        if ($rows === false) {
+            // Keys that are not native integers (stringified fetches, emulated
+            // prepares) or an ambiguous column list will not change between
+            // queries. Remember the rejection instead of repeating the join.
+            self::$joinableRelationClasses[$model::class.'.'.$name] = false;
+
+            return null;
+        }
 
         if ($rows === null) {
             return null;
@@ -279,7 +336,7 @@ trait LoadsJoinedRelations
         $instance = $this->newModelInstance();
         $multiple = count($rows) > 1;
 
-        if ($multiple && $this->usesScalarHydration() &&
+        if ($rows !== [] &&
             ($models = Model::hydrateScalarJoinedBatch($instance, $rows, $columns, $offset)) !== null) {
             return $instance->newCollection($models);
         }
@@ -312,7 +369,7 @@ trait LoadsJoinedRelations
 
         if (! isset($this->joinableEagerLoads[$name]) ||
             $this->joinableEagerLoads[$name] !== ($this->eagerLoad[$name] ?? null) ||
-            isset(self::$joinableRelationClasses[$key]) || count(self::$joinableRelationClasses) >= 256 ||
+            isset(self::$joinableRelationClasses[$key]) ||
             ! $this->usesScalarHydration() || ! Model::canInitializeScalarModel($class)) {
             return;
         }
@@ -389,6 +446,43 @@ trait LoadsJoinedRelations
             ['{', 'return', '$this', '->', 'belongsTo', '(', '@related', '::', 'class', ')', ';', '}'];
     }
 
+    /**
+     * Determine whether a failed joined read reports a condition of the
+     * connection or transaction instead of a problem with the statement.
+     */
+    private function joinFailureMustSurface(QueryException $e): bool
+    {
+        $container = Container::getInstance();
+
+        $lostConnection = $container->bound(LostConnectionDetectorContract::class)
+            ? $container[LostConnectionDetectorContract::class]
+            : new LostConnectionDetector;
+
+        if ($lostConnection->causedByLostConnection($e)) {
+            return true;
+        }
+
+        $concurrency = $container->bound(ConcurrencyErrorDetectorContract::class)
+            ? $container[ConcurrencyErrorDetectorContract::class]
+            : new ConcurrencyErrorDetector;
+
+        return $concurrency->causedByConcurrencyError($e);
+    }
+
+    /**
+     * Determine whether the database rejected the joined statement itself:
+     * SQLSTATE class 42 (syntax or name resolution), or SQLite's generic SQL error.
+     */
+    private function joinFailureIsPermanent(QueryException $e): bool
+    {
+        $previous = $e->getPrevious();
+        $state = (string) ($previous instanceof PDOException ? ($previous->errorInfo[0] ?? $e->getCode()) : $e->getCode());
+
+        return str_starts_with($state, '42') ||
+            ($previous instanceof PDOException && $state === 'HY000' && ($previous->errorInfo[1] ?? null) === 1 &&
+                $this->query->getConnection() instanceof SQLiteConnection);
+    }
+
     private function canJoinModel(Model $model): bool
     {
         $keyCast = $model->getCasts()[$model->getKeyName()] ?? null;
@@ -413,9 +507,10 @@ trait LoadsJoinedRelations
      * joins before hydrating any models.
      *
      * @param  array{list<string>, list<list<mixed>>}  $result
-     * @return array{list<list<mixed>>, array<int, list<mixed>>, list<string>, list<string>, int, int}|null
+     * @return array{list<list<mixed>>, array<int, list<mixed>>, list<string>, list<string>, int, int}|false|null
+     *                                                                                                 false when the result can never be joined, null for this result only
      */
-    private function splitJoinedRows(array $result, string $key, string $foreignKey, string $ownerKey, bool $withTotal = false, ?int &$total = null): ?array
+    private function splitJoinedRows(array $result, string $key, string $foreignKey, string $ownerKey, bool $withTotal = false, ?int &$total = null): array|false|null
     {
         [$columns, $rows] = $result;
 
@@ -423,13 +518,22 @@ trait LoadsJoinedRelations
             $totalColumn = count($columns) - 1;
 
             if (($columns[$totalColumn] ?? null) !== '__lf_page_total' ||
-                count(array_keys($columns, '__lf_page_total', true)) !== 1 || $rows === []) {
+                count(array_keys($columns, '__lf_page_total', true)) !== 1) {
+                return false;
+            }
+
+            // An empty page says nothing about the relation.
+            if ($rows === []) {
                 return null;
             }
 
             $value = $rows[0][$totalColumn];
 
-            if (! is_int($value) || $value < 1) {
+            if (! is_int($value)) {
+                return false;
+            }
+
+            if ($value < 1) {
                 return null;
             }
 
@@ -440,7 +544,7 @@ trait LoadsJoinedRelations
         $markers = array_keys($columns, '__lf_join_marker', true);
 
         if (count($markers) !== 1) {
-            return null;
+            return false;
         }
 
         $marker = $markers[0];
@@ -451,7 +555,7 @@ trait LoadsJoinedRelations
             ! in_array($ownerKey, $relatedColumns, true) ||
             count(array_unique($parentColumns)) !== count($parentColumns) ||
             count(array_unique($relatedColumns)) !== count($relatedColumns)) {
-            return null;
+            return false;
         }
 
         $childRows = [];
@@ -468,9 +572,12 @@ trait LoadsJoinedRelations
             $id = $row[$keyIndex];
             $childId = $row[$ownerIndex];
 
-            if (! is_int($id) || isset($seen[$id]) ||
-                ($row[$foreignIndex] !== null && ! is_int($row[$foreignIndex])) ||
+            if (! is_int($id) || ($row[$foreignIndex] !== null && ! is_int($row[$foreignIndex])) ||
                 ($childId !== null && ! is_int($childId))) {
+                return false;
+            }
+
+            if (isset($seen[$id])) {
                 return null;
             }
 
