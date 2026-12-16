@@ -92,6 +92,17 @@ Under Octane with FrankenPHP (one core for the server, MySQL on a second core, t
 
 A 21 minute run of a mixed load (45 percent `find()`, 25 percent hello, 15 percent raw query, 15 percent 50-row list) on the same setup served 853,556 requests, an average of 677 req/s, with no errors, a 99th percentile latency of 63 ms and memory growing from 133 MB to 146 MB with no recycling of workers. A bare FrankenPHP worker that returns a fixed string reaches about 15,000 req/s on the same core, so most of the gap between these figures and the in-process ones above is Octane and the HTTP layer, not the framework. These figures are well short of 3,000 req/s on one core with a database behind the routes.
 
+Octane itself costs a lot per request here. The same application in a plain FrankenPHP worker (boot once, then `Kernel::handle()` for each request, no Octane) on the same core gave:
+
+| Route | Laravel 13.x (`bc2c3c7`) | FastLara |
+| --- | ---: | ---: |
+| JSON hello | 2,306 req/s | 3,685 req/s |
+| `find()` and a JSON resource | 821 req/s | 1,371 req/s |
+| One raw query | 1,162 req/s | 1,821 req/s |
+| 50 rows with eager loading | 174 req/s | 513 req/s |
+
+The 21 minute mixed run in this mode served 1,462,465 requests at an average of 1,161 req/s with no errors, a 99th percentile of 45 ms and memory growing from 128 MB to 141 MB. So on one core a route that does no database work can pass 3,000 req/s with FastLara in a plain worker, and the mixed load with a database reached about 1,160 req/s. The mix is dominated by the 50-row list, so an application with lighter queries will land higher. Upstream was measured for 20 seconds per route only, not for the 21 minutes.
+
 On a single CPU, 3,000 requests per second leaves about 330 µs for the whole request, including the web server and the database. Of the routes above, plain JSON, a single raw query, `find()` with a resource and a validated POST fit inside that in PHP alone. A page that loads 50 rows with eager loading does not, at roughly 900 requests per second per core. Your own code, the database and the web server come on top of these figures.
 
 The web page figure depends on the disk. FastLara rewrites session and file cache entries in place under a lock, which is about 180 µs faster per write than Laravel's rewrite on ext4. Cookie, array or Redis sessions do not need that change.
