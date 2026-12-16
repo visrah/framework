@@ -207,7 +207,7 @@ class DatabaseEloquentTemplateHydrationTest extends TestCase
         $this->assertSame($calls + 4, TemplateHydrationCastsMethodModel::$castCalls);
     }
 
-    public function testHydrationModeIsResolvedOncePerContainerUntilFlushed()
+    public function testHydrationModeFollowsRuntimeConfigurationChanges()
     {
         $resolve = new ReflectionMethod(Builder::class, 'hydrationMode');
         $config = Container::getInstance()->make('config');
@@ -215,7 +215,7 @@ class DatabaseEloquentTemplateHydrationTest extends TestCase
         $this->assertSame('object', $resolve->invoke(null));
 
         $config->set('database.eloquent_hydration', 'scalar');
-        $this->assertSame('object', $resolve->invoke(null));
+        $this->assertSame('scalar', $resolve->invoke(null));
 
         Builder::flushHydrationMode();
         $this->assertSame('scalar', $resolve->invoke(null));
@@ -223,11 +223,18 @@ class DatabaseEloquentTemplateHydrationTest extends TestCase
         $this->useHydrationMode('off');
         $this->assertSame('off', $resolve->invoke(null));
 
-        // Clearing the booted models also forgets the resolved mode.
         Container::getInstance()->make('config')->set('database.eloquent_hydration', 'object');
-        $this->assertSame('off', $resolve->invoke(null));
-        Model::clearBootedModels();
         $this->assertSame('object', $resolve->invoke(null));
+
+        // A missing value falls back to the environment default.
+        Container::getInstance()->make('config')->set('database.eloquent_hydration', null);
+        $this->assertSame('object', $resolve->invoke(null));
+
+        // A configuration repository bound later is found once the resolved mode is flushed.
+        $config = new Repository(['database' => ['eloquent_hydration' => 'scalar']]);
+        Container::getInstance()->instance('config', $config);
+        Model::clearBootedModels();
+        $this->assertSame('scalar', $resolve->invoke(null));
     }
 
     public function testAttributesWithoutAnAccessorAreReadDirectlyOnModelsWithAccessors()

@@ -55,29 +55,39 @@ trait LoadsJoinedRelations
     /**
      * The hydration mode resolved for the current application container.
      *
-     * @var array{0: \WeakReference<\Illuminate\Container\Container>, 1: mixed}|null
+     * Holds the container, its configuration repository, the raw configured value and the mode it resolved to.
+     *
+     * @var array{0: \WeakReference<\Illuminate\Container\Container>, 1: \Illuminate\Contracts\Config\Repository|null, 2: mixed, 3: mixed}|null
      */
     private static ?array $resolvedHydrationMode = null;
 
     /**
-     * Resolve the configured hydration mode once per application container.
-     * Octane gives every request its own container, so each request resolves it again.
+     * Resolve the configured hydration mode.
+     *
+     * The configuration repository is resolved once per application container (Octane gives every
+     * request its own container), and the configured value is compared on every call, so runtime
+     * changes such as config(['database.eloquent_hydration' => ...]) apply immediately.
      */
     private static function hydrationMode(): mixed
     {
+        $resolved = self::$resolvedHydrationMode;
         $container = Container::getInstance();
 
-        if (self::$resolvedHydrationMode !== null && self::$resolvedHydrationMode[0]->get() === $container) {
-            return self::$resolvedHydrationMode[1];
+        if ($resolved !== null && $resolved[0]->get() === $container) {
+            $config = $resolved[1];
+            $raw = $config?->get('database.eloquent_hydration');
+
+            if ($raw === $resolved[2]) {
+                return $resolved[3];
+            }
+        } else {
+            $config = $container->bound('config') ? $container->make('config') : null;
+            $raw = $config?->get('database.eloquent_hydration');
         }
 
-        $mode = $container->bound('config')
-            ? $container->make('config')->get('database.eloquent_hydration')
-            : null;
+        $mode = $raw ?? Env::get('FASTLARA_HYDRATION', 'object');
 
-        $mode ??= Env::get('FASTLARA_HYDRATION', 'object');
-
-        self::$resolvedHydrationMode = [WeakReference::create($container), $mode];
+        self::$resolvedHydrationMode = [WeakReference::create($container), $config, $raw, $mode];
 
         return $mode;
     }

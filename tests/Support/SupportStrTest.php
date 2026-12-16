@@ -581,6 +581,32 @@ class SupportStrTest extends TestCase
         $this->assertEmpty($property->getValue());
     }
 
+    public function testCaseCachesAreBounded()
+    {
+        $reflection = new ReflectionClass(Str::class);
+
+        Str::flushCache();
+
+        for ($i = 0; $i < 2000; $i++) {
+            $this->assertSame("foo_bar{$i}", Str::snake("FooBar{$i}"));
+            $this->assertSame("foo-bar{$i}", Str::snake("FooBar{$i}", '-'));
+            $this->assertSame("FooBar{$i}", Str::studly("foo_bar{$i}"));
+            $this->assertSame("fooBar{$i}", Str::camel("foo_bar{$i}"));
+        }
+
+        foreach (['snakeCache', 'studlyCache', 'camelCache'] as $cache) {
+            $this->assertLessThanOrEqual(512, count($reflection->getProperty($cache)->getValue()));
+        }
+
+        $this->assertSame(['_' => 'foo_bar1999', '-' => 'foo-bar1999'], $reflection->getProperty('snakeCache')->getValue()['FooBar1999']);
+
+        Str::flushCache();
+
+        foreach (['snakeCache', 'studlyCache', 'camelCache'] as $cache) {
+            $this->assertEmpty($reflection->getProperty($cache)->getValue());
+        }
+    }
+
     public function testFinish()
     {
         $this->assertSame('abbc', Str::finish('ab', 'bc'));

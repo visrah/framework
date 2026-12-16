@@ -249,7 +249,16 @@ class Str
      */
     public static function camel($value)
     {
-        return static::$camelCache[$value] ?? static::$camelCache[$value] = static::lcfirst(static::studly($value));
+        if (isset(static::$camelCache[$value])) {
+            return static::$camelCache[$value];
+        }
+
+        // Bound the cache so a stream of unique inputs cannot grow a long-running worker.
+        if (count(static::$camelCache) >= 512) {
+            static::$camelCache = [];
+        }
+
+        return static::$camelCache[$value] = static::lcfirst(static::studly($value));
     }
 
     /**
@@ -1714,6 +1723,10 @@ class Str
             $value = static::lower(preg_replace('/(.)(?=[A-Z])/u', '$1'.$delimiter, $value));
         }
 
+        if (! isset(static::$snakeCache[$key]) && count(static::$snakeCache) >= 512) {
+            static::$snakeCache = [];
+        }
+
         return static::$snakeCache[$key][$delimiter] = $value;
     }
 
@@ -1870,6 +1883,10 @@ class Str
         $words = preg_split('/\s+/u', static::replace(['-', '_'], ' ', $value), -1, PREG_SPLIT_NO_EMPTY);
 
         $studlyWords = array_map(static::ucfirst(...), $words);
+
+        if (count(static::$studlyCache) >= 512) {
+            static::$studlyCache = [];
+        }
 
         return static::$studlyCache[$key] = implode('', $studlyWords);
     }

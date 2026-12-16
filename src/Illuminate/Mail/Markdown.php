@@ -50,11 +50,11 @@ class Markdown
     protected static $extensions = [];
 
     /**
-     * The cached Markdown converters, keyed by configuration and extensions.
+     * The converters reused by parse(), keyed by configuration and extensions.
      *
      * @var array<string, \League\CommonMark\MarkdownConverter>
      */
-    protected static $converters = [];
+    private static $parseConverters = [];
 
     /**
      * Create a new Markdown renderer instance.
@@ -158,7 +158,7 @@ class Markdown
     public static function parse($text, bool $encoded = false)
     {
         if ($encoded === false) {
-            return new HtmlString(static::converter()->convert($text)->getContent());
+            return new HtmlString(static::parseConverter()->convert($text)->getContent());
         }
 
         if (static::$withSecuredEncoding === true || $encoded === true) {
@@ -171,7 +171,7 @@ class Markdown
 
                 $html = strtr($value, $replacements);
 
-                return static::converter([
+                return static::parseConverter([
                     'html_input' => 'escape',
                 ])->convert($html)->getContent();
             });
@@ -180,7 +180,7 @@ class Markdown
         $html = '';
 
         try {
-            $html = static::converter()->convert($text)->getContent();
+            $html = static::parseConverter()->convert($text)->getContent();
         } finally {
             EncodedHtmlString::flushState();
         }
@@ -198,36 +198,59 @@ class Markdown
      */
     public static function converter(array $config = [])
     {
-        // Building a CommonMark environment registers dozens of parsers and renderers, so
-        // converters are reused for identical scalar configuration and extension lists.
-        // The environment is immutable once used, and per-document state is reset by
-        // CommonMark itself on every conversion, so sharing a converter is safe.
-        $cacheKey = static::converterCacheKey($config);
+        $environment = new Environment(array_merge([
+            'allow_unsafe_links' => false,
+        ], $config));
 
-        if ($cacheKey !== null && isset(static::$converters[$cacheKey])) {
-            return static::$converters[$cacheKey];
+        $environment->addExtension(new CommonMarkCoreExtension);
+        $environment->addExtension(new TableExtension);
+
+        foreach (static::$extensions as $extensionClass) {
+            $environment->addExtension(new $extensionClass);
         }
 
-        $converter = static::createConverter($config);
+        return new MarkdownConverter($environment);
+    }
 
-        if ($cacheKey !== null) {
-            if (count(static::$converters) >= 16) {
-                static::$converters = [];
-            }
-
-            static::$converters[$cacheKey] = $converter;
+    /**
+     * Get the converter used by parse(), reusing one per configuration and extension list.
+     *
+     * Building a CommonMark environment registers dozens of parsers and renderers. The converters
+     * cached here never leave this class, so no caller can add extensions to a shared environment;
+     * converter() keeps returning a fresh instance. Subclasses that override converter() are not cached.
+     *
+     * @param  array<string, mixed>  $config
+     * @return \League\CommonMark\MarkdownConverter
+     */
+    private static function parseConverter(array $config = [])
+    {
+        if (static::class !== self::class) {
+            return static::converter($config);
         }
 
-        return $converter;
+        $cacheKey = self::converterCacheKey($config);
+
+        if ($cacheKey === null) {
+            return self::converter($config);
+        }
+
+        if (isset(self::$parseConverters[$cacheKey])) {
+            return self::$parseConverters[$cacheKey];
+        }
+
+        if (count(self::$parseConverters) >= 16) {
+            self::$parseConverters = [];
+        }
+
+        return self::$parseConverters[$cacheKey] = self::converter($config);
     }
 
     /**
      * Get the converter cache key for the given configuration, or null if it is not cacheable.
      *
      * @param  array<string, mixed>  $config
-     * @return string|null
      */
-    protected static function converterCacheKey(array $config)
+    private static function converterCacheKey(array $config): ?string
     {
         $scalar = true;
 
@@ -241,29 +264,7 @@ class Markdown
             return null;
         }
 
-        return serialize([static::class, $config, static::$extensions]);
-    }
-
-    /**
-     * Create a new Markdown converter instance.
-     *
-     * @param  array<string, mixed>  $config
-     * @return \League\CommonMark\MarkdownConverter
-     */
-    protected static function createConverter(array $config)
-    {
-        $environment = new Environment(array_merge([
-            'allow_unsafe_links' => false,
-        ], $config));
-
-        $environment->addExtension(new CommonMarkCoreExtension);
-        $environment->addExtension(new TableExtension);
-
-        foreach (static::$extensions as $extensionClass) {
-            $environment->addExtension(new $extensionClass);
-        }
-
-        return new MarkdownConverter($environment);
+        return serialize([$config, self::$extensions]);
     }
 
     /**
@@ -364,6 +365,6 @@ class Markdown
     {
         static::$withSecuredEncoding = false;
         static::$extensions = [];
-        static::$converters = [];
+        self::$parseConverters = [];
     }
 }

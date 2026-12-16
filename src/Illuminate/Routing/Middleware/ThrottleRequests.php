@@ -146,6 +146,10 @@ class ThrottleRequests
     /**
      * Handle an incoming request.
      *
+     * X-RateLimit-Remaining is computed from the count returned by the hit, not by reading the
+     * counter again after the handler runs. If the handler (or another request in between) hits
+     * or clears the same key, the header reflects the count at the time of this request's hit.
+     *
      * @param  \Illuminate\Http\Request  $request
      * @return \Symfony\Component\HttpFoundation\Response
      *

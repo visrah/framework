@@ -16,11 +16,38 @@ class MailMarkdownConverterCacheTest extends TestCase
         parent::tearDown();
     }
 
-    public function testConvertersAreReusedForTheSameConfiguration()
+    public function testParseReusesConvertersForTheSameConfiguration()
     {
-        $this->assertSame(Markdown::converter(), Markdown::converter());
-        $this->assertSame(Markdown::converter(['html_input' => 'escape']), Markdown::converter(['html_input' => 'escape']));
-        $this->assertNotSame(Markdown::converter(), Markdown::converter(['html_input' => 'escape']));
+        $converters = new \ReflectionProperty(Markdown::class, 'parseConverters');
+
+        Markdown::parse('a');
+        Markdown::parse('b');
+        Markdown::parse('c', encoded: true);
+
+        $this->assertCount(1, $converters->getValue());
+    }
+
+    public function testConverterAlwaysReturnsAFreshInstance()
+    {
+        $this->assertNotSame(Markdown::converter(), Markdown::converter());
+    }
+
+    public function testCustomisingAConverterDoesNotAffectParse()
+    {
+        $this->assertSame("<p>~~a~~</p>\n", (string) Markdown::parse('~~a~~'));
+
+        $converter = Markdown::converter();
+        $converter->getEnvironment()->addExtension(new StrikethroughExtension);
+
+        $this->assertSame("<p><del>b</del></p>\n", $converter->convert('~~b~~')->getContent());
+        $this->assertSame("<p>~~c~~</p>\n", (string) Markdown::parse('~~c~~'));
+
+        Markdown::flushState();
+
+        $converter = Markdown::converter();
+        $converter->getEnvironment()->addExtension(new StrikethroughExtension);
+
+        $this->assertSame("<p>~~d~~</p>\n", (string) Markdown::parse('~~d~~'));
     }
 
     public function testReusedConvertersProduceIdenticalOutput()
@@ -49,10 +76,29 @@ class MailMarkdownConverterCacheTest extends TestCase
         $this->assertSame("<p>~~gone~~</p>\n", (string) Markdown::parse('~~gone~~'));
     }
 
-    public function testNonScalarConfigurationIsNotCached()
+    public function testSubclassesOverridingTheConverterAreNotCached()
     {
+        $this->assertSame("<p>sub</p>\n", (string) MailMarkdownConverterCacheSubclass::parse('x'));
+        $this->assertSame("<p>sub</p>\n", (string) MailMarkdownConverterCacheSubclass::parse('y'));
+        $this->assertSame("<p>x</p>\n", (string) Markdown::parse('x'));
+    }
+}
 
-        $this->assertNotSame(Markdown::converter(['html_input' => 'allow', 'x' => [new \stdClass]]), Markdown::converter(['html_input' => 'allow', 'x' => [new \stdClass]]));
+class MailMarkdownConverterCacheSubclass extends Markdown
+{
+    public static function converter(array $config = [])
+    {
+        return new class(parent::converter($config))
+        {
+            public function __construct(private $converter)
+            {
+            }
+
+            public function convert($text)
+            {
+                return $this->converter->convert('sub');
+            }
+        };
     }
 }
 

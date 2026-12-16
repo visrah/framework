@@ -484,7 +484,7 @@ class RouteCollectionTest extends TestCase
         $this->assertSame($fallback, $routes->match(Request::create('/missing/path')));
     }
 
-    public function testWarmedRouteIndexIsRebuiltWhenTheCollectionChanges()
+    public function testWarmedRouteIndexRevalidatesChangedCompiledPatternsAndAddedRoutes()
     {
         $routes = $this->routeCollection;
 
@@ -498,6 +498,15 @@ class RouteCollectionTest extends TestCase
         $routes->match(Request::create('/last'));
         $this->assertSame($last, $routes->match(Request::create('/last')));
 
+        $changed->compiled = (new Route('GET', 'changed', fn () => null))->toSymfonyRoute()->compile();
+
+        $this->assertSame($changed, $routes->match(Request::create('/changed')));
+
+        $compiled = (new Route('GET', 'changed-again', fn () => null))->toSymfonyRoute()->compile();
+        $changed->compiled->__unserialize($compiled->__serialize());
+
+        $this->assertSame($changed, $routes->match(Request::create('/changed-again')));
+
         $added = $routes->add(new Route('GET', 'added', fn () => null));
 
         $this->assertSame($added, $routes->match(Request::create('/added')));
@@ -505,19 +514,77 @@ class RouteCollectionTest extends TestCase
         $replacement = $routes->add(new Route('GET', 'added', fn () => null));
 
         $this->assertSame($replacement, $routes->match(Request::create('/added')));
+    }
 
-        // The index is keyed to the collection, not to each request: compiled patterns replaced
-        // by hand are picked up once the collection changes or its lookups are refreshed.
-        $changed->compiled = (new Route('GET', 'changed', fn () => null))->toSymfonyRoute()->compile();
-        $routes->refreshNameLookups();
+    public function testWarmedRouteIndexNoticesRoutesRewrittenAtRuntime()
+    {
+        $routes = $this->routeCollection;
 
-        $this->assertSame($changed, $routes->match(Request::create('/changed')));
+        for ($i = 0; $i < 80; $i++) {
+            $routes->add(new Route('GET', "r{$i}/{id}", fn () => null));
+        }
 
-        $compiled = (new Route('GET', 'changed-again', fn () => null))->toSymfonyRoute()->compile();
-        $changed->compiled->__unserialize($compiled->__serialize());
-        $routes->refreshActionLookups();
+        $target = $routes->add(new Route('GET', 'old/{id}', fn () => null));
 
-        $this->assertSame($changed, $routes->match(Request::create('/changed-again')));
+        for ($i = 0; $i < 80; $i++) {
+            $routes->match(Request::create("/r{$i}/1"));
+        }
+
+        $this->assertSame($target, $routes->match(Request::create('/old/1')));
+        $this->assertSame($target, $routes->match(Request::create('/old/1')));
+
+        $target->setUri('new/{id}');
+        $target->compiled = null;
+
+        $this->assertSame($target, $routes->match(Request::create('/new/1')));
+        $this->assertSame(['id' => '1'], $target->parameters());
+        $this->assertSame($target, $routes->match(Request::create('/new/2', 'HEAD')));
+
+        $target->setUri('newer/{id}');
+        $target->compiled = null;
+
+        $this->assertSame($target, $routes->match(Request::create('/newer/3')));
+
+        $this->expectException(NotFoundHttpException::class);
+
+        $routes->match(Request::create('/old/1'));
+    }
+
+    public function testRouteIndexIsBuiltBeforeEveryRouteHasBeenMatched()
+    {
+        $routes = $this->routeCollection;
+
+        for ($i = 0; $i < 300; $i++) {
+            $routes->add(new Route('GET', "r{$i}/{id}", fn () => null));
+        }
+
+        $this->assertSame('r249/{id}', $routes->match(Request::create('/r249/1'))->uri());
+
+        $indexes = (new \ReflectionProperty(RouteCollection::class, 'routeIndexes'))->getValue($routes);
+
+        $this->assertIsArray($indexes['GET']);
+        $this->assertCount(284, $indexes['GET']['routes']);
+    }
+
+    public function testRouteIndexFallsBackToScanningWhenARouteCannotCompile()
+    {
+        $routes = $this->routeCollection;
+
+        for ($i = 0; $i < 80; $i++) {
+            $routes->add(new Route('GET', "filler{$i}", fn () => null));
+        }
+
+        $routes->add(new Route('GET', 'broken/{a}/{a}', fn () => null));
+
+        $this->assertSame('filler3', $routes->match(Request::create('/filler3'))->uri());
+
+        $indexes = (new \ReflectionProperty(RouteCollection::class, 'routeIndexes'))->getValue($routes);
+
+        $this->assertFalse($indexes['GET']);
+
+        $this->expectException(LogicException::class);
+
+        $routes->match(Request::create('/missing'));
     }
 
     public function testWarmedRouteIndexDoesNotSkipCustomValidators()
