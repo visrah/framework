@@ -580,12 +580,16 @@ class Collection implements ArrayAccess, CanBeEscapedWhenCastToString, Enumerabl
                     default => $groupKey,
                 };
 
-                if (! array_key_exists($groupKey, $results)) {
-                    $results[$groupKey] = $this->newInstance();
+                if ($preserveKeys) {
+                    $results[$groupKey][$key] = $value;
+                } else {
+                    $results[$groupKey][] = $value;
                 }
-
-                $results[$groupKey]->offsetSet($preserveKeys ? $key : null, $value);
             }
+        }
+
+        foreach ($results as $groupKey => $items) {
+            $results[$groupKey] = $this->newInstance($items);
         }
 
         $result = $this->newInstance($results);
@@ -1659,49 +1663,69 @@ class Collection implements ArrayAccess, CanBeEscapedWhenCastToString, Enumerabl
      */
     protected function sortByMany(array $comparisons = [], int $options = SORT_REGULAR)
     {
-        $items = $this->items;
-
         $php86 = version_compare(PHP_VERSION, '8.6.0', '>=');
         $sortLocaleString = $php86 === true ? 5 : SORT_LOCALE_STRING;
 
-        uasort($items, function ($a, $b) use ($comparisons, $options, $php86, $sortLocaleString) {
-            foreach ($comparisons as $comparison) {
-                $comparison = Arr::wrap($comparison);
+        // Resolve the direction and comparer of every comparison once, and read
+        // each property once per item, instead of doing both for every pair.
+        $plan = [];
 
-                $prop = $comparison[0];
+        foreach ($comparisons as $comparison) {
+            $comparison = Arr::wrap($comparison);
 
-                $direction = match (Arr::get($comparison, 1, true)) {
-                    true, 'asc', SortDirection::Ascending => SortDirection::Ascending,
-                    false, 'desc', SortDirection::Descending => SortDirection::Descending,
-                    default => SortDirection::Descending, // for backwards compatibility
+            $prop = $comparison[0];
+
+            $descending = match (Arr::get($comparison, 1, true)) {
+                true, 'asc', SortDirection::Ascending => false,
+                false, 'desc', SortDirection::Descending => true,
+                default => true, // for backwards compatibility
+            };
+
+            if (! is_string($prop) && is_callable($prop)) {
+                $plan[] = [true, $prop, $descending];
+
+                continue;
+            }
+
+            if (($options & SORT_FLAG_CASE) === SORT_FLAG_CASE) {
+                $compare = ($options & SORT_NATURAL) === SORT_NATURAL
+                    ? strnatcasecmp(...)
+                    : strcasecmp(...);
+            } else {
+                $compare = match ($options) {
+                    SORT_NUMERIC => static fn ($x, $y) => (float) $x <=> (float) $y,
+                    SORT_STRING => strcmp(...),
+                    SORT_NATURAL => static fn ($x, $y) => strnatcmp((string) $x, (string) $y),
+                    $sortLocaleString => $php86 === true
+                        ? static fn ($x, $y) => Collator::create('')->compare($x, $y)
+                        : strcoll(...),
+                    default => static fn ($x, $y) => $x <=> $y,
                 };
+            }
 
-                if (! is_string($prop) && is_callable($prop)) {
-                    $result = $prop($a, $b);
+            $plan[] = [false, $prop, $descending, $compare];
+        }
+
+        $rows = [];
+
+        foreach ($this->items as $key => $item) {
+            $row = [$key, $item];
+
+            foreach ($plan as $step) {
+                $row[] = $step[0] ? null : data_get($item, $step[1]);
+            }
+
+            $rows[] = $row;
+        }
+
+        usort($rows, function ($a, $b) use ($plan) {
+            foreach ($plan as $i => $step) {
+                if ($step[0]) {
+                    $result = $step[1]($a[1], $b[1]);
                 } else {
-                    $values = [data_get($a, $prop), data_get($b, $prop)];
-
-                    if ($direction === SortDirection::Descending) {
-                        $values = array_reverse($values);
-                    }
-
-                    if (($options & SORT_FLAG_CASE) === SORT_FLAG_CASE) {
-                        if (($options & SORT_NATURAL) === SORT_NATURAL) {
-                            $result = strnatcasecmp($values[0], $values[1]);
-                        } else {
-                            $result = strcasecmp($values[0], $values[1]);
-                        }
-                    } else {
-                        $result = match ($options) {
-                            SORT_NUMERIC => (float) $values[0] <=> (float) $values[1],
-                            SORT_STRING => strcmp($values[0], $values[1]),
-                            SORT_NATURAL => strnatcmp((string) $values[0], (string) $values[1]),
-                            $sortLocaleString => $php86 === true
-                                ? Collator::create('')->compare($values[0], $values[1])
-                                : strcoll($values[0], $values[1]),
-                            default => $values[0] <=> $values[1],
-                        };
-                    }
+                    $result = $step[2]
+                        ? $step[3]($b[$i + 2], $a[$i + 2])
+                        : $step[3]($a[$i + 2], $b[$i + 2]);
                 }
 
                 if ($result === 0) {
@@ -1710,7 +1734,15 @@ class Collection implements ArrayAccess, CanBeEscapedWhenCastToString, Enumerabl
 
                 return $result;
             }
+
+            return 0;
         });
+
+        $items = [];
+
+        foreach ($rows as [$key, $item]) {
+            $items[$key] = $item;
+        }
 
         return $this->newInstance($items);
     }
@@ -1941,8 +1973,54 @@ class Collection implements ArrayAccess, CanBeEscapedWhenCastToString, Enumerabl
             });
         }
 
-        return $this->reject(function ($item, $key) use ($callback, $strict, &$exists) {
-            if (in_array($id = $callback($item, $key), $exists, $strict)) {
+        // Loose comparison only differs from identity for ints and for numeric
+        // strings, so those use a hash lookup while every other value falls
+        // back to scanning the values seen so far.
+        $ints = [];
+        $strings = [];
+        $mode = null;
+
+        return $this->reject(function ($item, $key) use ($callback, $strict, &$exists, &$ints, &$strings, &$mode) {
+            $id = $callback($item, $key);
+
+            if ($strict === false && $mode !== 'mixed') {
+                $type = is_int($id) ? 'int' : (is_string($id) ? 'string' : 'mixed');
+
+                if ($mode === null || $mode === $type) {
+                    $mode = $type;
+                } else {
+                    $mode = 'mixed';
+                }
+
+                if ($mode === 'int') {
+                    if (isset($ints[$id])) {
+                        return true;
+                    }
+
+                    $ints[$id] = true;
+                    $exists[] = $id;
+
+                    return null;
+                }
+
+                if ($mode === 'string') {
+                    $numeric = is_numeric($id);
+
+                    if ($numeric ? in_array($id, $exists, false) : isset($strings[$id])) {
+                        return true;
+                    }
+
+                    if (! $numeric) {
+                        $strings[$id] = true;
+                    }
+
+                    $exists[] = $id;
+
+                    return null;
+                }
+            }
+
+            if (in_array($id, $exists, $strict)) {
                 return true;
             }
 

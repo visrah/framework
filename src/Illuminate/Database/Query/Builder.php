@@ -4076,13 +4076,25 @@ class Builder implements BuilderContract
     {
         $this->columns ??= ['*'];
 
-        return (new LazyCollection(function () {
-            yield from $this->connection->cursor(
+        return new LazyCollection(function () {
+            $records = $this->connection->cursor(
                 $this->toSql(), $this->getBindings(), ! $this->useWritePdo, $this->fetchUsing
             );
-        }))->map(function ($item) {
-            return $this->applyAfterQueryCallbacks(new Collection([$item]))->first();
-        })->reject(fn ($item) => is_null($item));
+
+            if (empty($this->afterQueryCallbacks)) {
+                yield from $records;
+
+                return;
+            }
+
+            foreach ($records as $key => $item) {
+                $item = $this->applyAfterQueryCallbacks(new Collection([$item]))->first();
+
+                if (! is_null($item)) {
+                    yield $key => $item;
+                }
+            }
+        });
     }
 
     /**

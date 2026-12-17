@@ -874,10 +874,18 @@ class Arr
 
         [$value, $key] = static::explodePluckParameters($value, $key);
 
+        // A single plain segment can be read straight from array items.
+        $plainValue = is_array($value) && count($value) === 1 && isset($value[0])
+            && is_string($value[0]) && strpbrk($value[0], '*{\\') === false;
+        $plainKey = is_array($key) && count($key) === 1 && isset($key[0])
+            && is_string($key[0]) && strpbrk($key[0], '*{\\') === false;
+        $plainValueName = $plainValue ? $value[0] : null;
+        $plainKeyName = $plainKey ? $key[0] : null;
+
         foreach ($array as $item) {
             $itemValue = $value instanceof Closure
                 ? $value($item)
-                : data_get($item, $value);
+                : ($plainValue && is_array($item) && array_key_exists($plainValueName, $item) ? $item[$plainValueName] : data_get($item, $value));
 
             // If the key is "null", we will just append the value to the array and keep
             // looping. Otherwise we will key the array using the value of the key we
@@ -887,7 +895,7 @@ class Arr
             } else {
                 $itemKey = $key instanceof Closure
                     ? $key($item)
-                    : data_get($item, $key);
+                    : ($plainKey && is_array($item) && array_key_exists($plainKeyName, $item) ? $item[$plainKeyName] : data_get($item, $key));
 
                 if (is_object($itemKey) && method_exists($itemKey, '__toString')) {
                     $itemKey = (string) $itemKey;

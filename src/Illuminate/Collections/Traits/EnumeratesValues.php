@@ -215,16 +215,17 @@ trait EnumeratesValues
     {
         $callback = $this->valueRetriever($callback);
 
-        $reduced = $this->reduce(static function (&$reduce, $value) use ($callback) {
+        $total = 0;
+        $count = 0;
+
+        foreach ($this as $value) {
             if (! is_null($resolved = $callback($value))) {
-                $reduce[0] += $resolved;
-                $reduce[1]++;
+                $total += $resolved;
+                $count++;
             }
+        }
 
-            return $reduce;
-        }, [0, 0]);
-
-        return $reduced[1] ? $reduced[0] / $reduced[1] : null;
+        return $count ? $total / $count : null;
     }
 
     /**
@@ -595,7 +596,13 @@ trait EnumeratesValues
             ? $this->identity()
             : $this->valueRetriever($callback);
 
-        return $this->reduce(fn ($result, $item, $key) => $result + $callback($item, $key), 0);
+        $result = 0;
+
+        foreach ($this as $key => $item) {
+            $result += $callback($item, $key);
+        }
+
+        return $result;
     }
 
     /**
@@ -1163,12 +1170,24 @@ trait EnumeratesValues
             $operator = '=';
         }
 
-        return function ($item) use ($key, $operator, $value) {
-            $retrieved = enum_value(data_get($item, $key));
-            $value = enum_value($value);
+        $value = enum_value($value);
+        $valueIsString = is_string($value) || $value instanceof \Stringable;
+        $plainKey = (is_string($key) || is_int($key)) && (! is_string($key) || strpbrk($key, '.*{') === false);
+
+        return function ($item) use ($key, $operator, $value, $valueIsString, $plainKey) {
+            if ($plainKey && is_array($item) && array_key_exists($key, $item)) {
+                $retrieved = $item[$key];
+            } elseif ($plainKey && $item instanceof \stdClass && isset($item->{$key})) {
+                $retrieved = $item->{$key};
+            } else {
+                $retrieved = data_get($item, $key);
+            }
+
+            if (is_object($retrieved)) {
+                $retrieved = enum_value($retrieved);
+            }
 
             $retrievedIsString = is_string($retrieved) || $retrieved instanceof \Stringable;
-            $valueIsString = is_string($value) || $value instanceof \Stringable;
 
             if (! ($retrievedIsString && $valueIsString) && (is_object($retrieved) !== is_object($value))) {
                 return in_array($operator, ['!=', '<>', '!==']);
@@ -1212,6 +1231,12 @@ trait EnumeratesValues
     {
         if ($this->useAsCallable($value)) {
             return $value;
+        }
+
+        if (is_string($value) && strpbrk($value, '.*{\\') === false || is_int($value)) {
+            return static fn ($item) => is_array($item) && array_key_exists($value, $item)
+                ? $item[$value]
+                : data_get($item, $value);
         }
 
         return fn ($item) => data_get($item, $value);

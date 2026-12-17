@@ -22,6 +22,7 @@ use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Pagination\Paginator;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Collection as BaseCollection;
+use Illuminate\Support\LazyCollection;
 use Illuminate\Support\Str;
 use Illuminate\Support\Traits\ForwardsCalls;
 use ReflectionClass;
@@ -1167,13 +1168,28 @@ class Builder implements BuilderContract
     {
         $instance = $this->newModelInstance();
 
-        return $this->applyScopes()->query->cursor()->map(function ($record) use ($instance) {
-            $model = $instance->newFromBuilder($record);
+        $builder = $this->applyScopes();
+        $records = $builder->query->cursor();
 
-            $model->preventsLazyLoading = Model::preventsLazyLoading();
+        return new LazyCollection(function () use ($instance, $records) {
+            foreach ($records as $key => $record) {
+                $model = self::hydrationMode() !== 'off'
+                    ? (Model::hydrateScalarBatch($instance, [$record])[0] ?? null)
+                    : null;
 
-            return $this->applyAfterQueryCallbacks($instance->newCollection([$model]))->first();
-        })->reject(fn ($model) => is_null($model));
+                $model ??= $instance->newFromBuilder($record);
+
+                $model->preventsLazyLoading = Model::preventsLazyLoading();
+
+                if ($this->afterQueryCallbacks !== []) {
+                    $model = $this->applyAfterQueryCallbacks($instance->newCollection([$model]))->first();
+                }
+
+                if (! is_null($model)) {
+                    yield $key => $model;
+                }
+            }
+        });
     }
 
     /**
