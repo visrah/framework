@@ -81,16 +81,22 @@ The same scenarios against a real MySQL 8.0 server on the loopback interface sho
 
 Prepared reads help `find()` by about 12 percent on MySQL and make no measurable difference elsewhere, and the raw query is slightly slower with them, so they stay off by default. Because every query also waits on the network and on MySQL, the wall-clock gain per request is smaller than these CPU figures suggest.
 
-Under Octane with FrankenPHP (one core for the server, MySQL on a second core, the load generator on two others, two workers), the same application gave these results, 30 seconds per route at 32 connections:
+Under Octane with FrankenPHP (one core for the server, MySQL on a second core, the load generator on two others, two workers, 30 seconds per route at 32 connections), the same application gave these results. Laravel 13.x ran on the stock Octane package, the other two on the Octane fork in `visrah/octane`:
 
-| Route | Laravel 13.x (`bc2c3c7`) | FastLara |
-| --- | ---: | ---: |
-| JSON hello | 936 req/s | 1,123 req/s |
-| `find()` and a JSON resource | 578 req/s | 723 req/s |
-| One raw query | 696 req/s | 837 req/s |
-| 50 rows with eager loading | 167 req/s | 388 req/s |
+| Route | Laravel 13.x (`bc2c3c7`) | FastLara `327c3ce` | Current |
+| --- | ---: | ---: | ---: |
+| JSON hello | 1,169 req/s | 1,740 req/s | 1,631 req/s |
+| `find()` and a JSON resource | 729 req/s | 851 req/s | 949 req/s |
+| One raw query | 898 req/s | 1,094 req/s | 1,107 req/s |
+| 50 rows with eager loading | 169 req/s | 187 req/s | 413 req/s |
 
-A 21 minute run of a mixed load (45 percent `find()`, 25 percent hello, 15 percent raw query, 15 percent 50-row list) on the same setup served 853,556 requests, an average of 677 req/s, with no errors, a 99th percentile latency of 63 ms and memory growing from 133 MB to 146 MB with no recycling of workers. A bare FrankenPHP worker that returns a fixed string reaches about 15,000 req/s on the same core, so most of the gap between these figures and the in-process ones above is Octane and the HTTP layer, not the framework. These figures are well short of 3,000 req/s on one core with a database behind the routes.
+Hello is not clearly better than the earlier FastLara release under Octane. Two repeats of it gave 1,617 and 1,491 req/s for the earlier release and 1,704 and 1,713 for the current code.
+
+A 21 minute run of a mixed load (45 percent `find()`, 25 percent hello, 15 percent raw query, 15 percent 50-row list) on the current code under Octane served 1,064,933 requests, an average of 845 req/s, with no errors, a 99th percentile latency of 55 ms and memory at about 141 MB with no recycling of workers.
+
+Octane's 40 `RequestReceived` listeners cost about 240 µs per request on hello, which is more than the framework kernel itself. With them removed, as a diagnostic only, hello went from 1,698 to 2,842 req/s. Most of that is the listener work, not the event dispatcher. The largest single item is freeing the previous request's cloned application, and the router listener grows with the number of routes because it resets every route's container on each request. Do not leave the log channel set to `null` through `LOG_CHANNEL=null`: the value is read as an empty channel name and every request then builds an emergency logger, which costs about 60 µs per request.
+
+A bare FrankenPHP worker that returns a fixed string reaches about 15,000 req/s on the same core.
 
 Octane itself costs a lot per request here. The same application in a plain FrankenPHP worker (boot once, then `Kernel::handle()` for each request, no Octane) on the same core gave:
 
@@ -111,8 +117,6 @@ Against the FastLara release this work started from (`327c3ce`), the current cod
 | 50 rows with eager loading | 171 req/s | 511 req/s |
 
 In process on MySQL (PHP CPU per request, median of three), the same comparison is 396 to 228 µs for the raw query, 723 to 501 µs for `find()`, 5,512 to 1,618 µs for the 50-row list and 1,017 to 834 µs for a validated POST with an insert.
-
-Under Octane the gap to the earlier FastLara release is much smaller, because Octane's own per-request cost dominates: hello 1,131 against 1,123 req/s, `find()` 696 against 723, the raw query 833 against 837, and only the 50-row list improves clearly, from 167 to 388 req/s.
 
 The 21 minute mixed run in this mode served 1,462,465 requests at an average of 1,161 req/s with no errors, a 99th percentile of 45 ms and memory growing from 128 MB to 141 MB. So on one core a route that does no database work can pass 3,000 req/s with FastLara in a plain worker, and the mixed load with a database reached about 1,160 req/s. The mix is dominated by the 50-row list, so an application with lighter queries will land higher. Upstream ran the same 21 minute mix at 612 req/s (771,754 requests, no errors, 99th percentile 81 ms, memory flat at 139 MB), so FastLara served about 1.9 times as many requests.
 
