@@ -132,6 +132,18 @@ An earlier version of this page claimed 8.3x higher throughput in a Chirper benc
 
 - Use a persistent worker (Octane with FrankenPHP or Swoole) for high request rates. A fresh PHP-FPM request costs about 1.1 ms in boot work alone, even with every cache warm, so it cannot reach 1,000 requests per second on one core.
 - Do not enable `opcache.jit=tracing` on PHP 8.3.6, with FastLara or with Laravel. That PHP version has an engine bug in tracing JIT that can leave a local variable undefined after a recursive call, and a second one that can crash the process. Both were reproduced in small scripts that contain no framework code. Run without JIT, or test `opcache.jit=function` carefully. Check PHP 8.4 and later yourself before using JIT there.
+
+### PHP 8.6
+
+The full unit suite (every non-integration directory) was run on PHP 8.6.0 for both trees. Each ran 545 failing tests, all environmental (no Redis server, AWS, Mercure, root user and similar), and none fail only on FastLara. In-process CPU per request on PHP 8.6.0 (ZTS build bundled with FrankenPHP, OPcache on, one core, array sessions), upstream Laravel 13.47 against current FastLara:
+
+| Route | Laravel, no JIT | FastLara, no JIT | Laravel, tracing JIT | FastLara, tracing JIT |
+| --- | ---: | ---: | ---: | ---: |
+| hello (µs) | 306 | 138 | 263 | 64 |
+| 404 (µs) | 343 | 157 | 239 | 95 |
+| Blade page, 40 components (µs) | 3,499 | 1,952 | 3,011 | 1,634 |
+
+Tracing JIT showed no wrong results or crashes on 8.6 in these runs. Under Octane on FrankenPHP (one core, two workers, `/api/hello`), `opcache.jit=tracing` gave 1,618 and 1,486 req/s against 1,170 and 1,182 without JIT; `opcache.jit=function` was slower than no JIT (1,111 and 1,058). A 100 second run with tracing JIT served 128,295 requests with no errors, p99 46 ms and workers at about 120 to 150 MB. The ZTS build is slower than the NTS 8.3 figures above, so compare columns within this table only. Test JIT on your own application before turning it on.
 - Set `opcache.validate_timestamps=0` in production and run `config:cache`, `route:cache`, `event:cache` and `view:cache`.
 - Avoid file sessions on a busy server. Use cookie or Redis sessions, or stateless API routes.
 - Do not check a bcrypt password on every request. A cost 12 check takes about 200 ms. Use a fast hash for API tokens.
