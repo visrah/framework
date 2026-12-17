@@ -240,7 +240,7 @@ FASTLARA_OCTANE_DIRECT=1
 | Setting | Description |
 | --- | --- |
 | `FASTLARA_HYDRATION=scalar` | Also loads eligible `belongsTo` relationships and pagination counts with one rewritten SQL query. Results remain full Eloquent models. |
-| `FASTLARA_PREPARED_READS=1` | Reuses up to 16 native prepared statements per eligible MySQL or SQLite connection, with fresh execution and bindings on every read. |
+| `FASTLARA_PREPARED_READS=1` | Reuses up to 16 native prepared statements per eligible MySQL or SQLite connection, with fresh execution and bindings on every read. It is on by default when the app runs under Octane (`LARAVEL_OCTANE` is set); set `FASTLARA_PREPARED_READS=0` or `prepared_reads => false` to turn it off. Elsewhere it stays off. |
 | `FASTLARA_OCTANE_DIRECT=1` | Runs FrankenPHP directly without the resident Artisan supervisor when supported. |
 
 `FASTLARA_HYDRATION` has three values:
@@ -263,7 +263,7 @@ Database fast paths can also be set per connection in `config/database.php`. A c
 
 | Connection key | Drivers | Description |
 | --- | --- | --- |
-| `prepared_reads` | MySQL, SQLite | Same as `FASTLARA_PREPARED_READS`. MySQL also needs `PDO::ATTR_EMULATE_PREPARES => false` in `options`. |
+| `prepared_reads` | MySQL, SQLite | Same as `FASTLARA_PREPARED_READS`. `false` also turns off the Octane default. MySQL also needs `PDO::ATTR_EMULATE_PREPARES => false` in `options`. |
 | `join_statements` | MySQL, SQLite | Same as `FASTLARA_JOIN_STATEMENTS`. |
 | `prepared_reads_limit` | MySQL, SQLite | Cached statements per connection, default `16`. Each one holds a server-side statement, counted against MySQL's `max_prepared_stmt_count`. If that limit is hit, the cache is cleared and the statement is prepared again once. |
 | `prepared_reads_ttl` | MySQL, SQLite | Maximum age of the cache in seconds, default `300`. When it is reached, the next read clears the cache and prepares its statement again. `0` turns the limit off. |

@@ -327,7 +327,7 @@ class Connection implements ConnectionInterface
         }
 
         if ($this::class === MySqlConnection::class || $this::class === SQLiteConnection::class) {
-            $this->reusePreparedReads = self::fastPathEnabled($config, 'prepared_reads', 'FASTLARA_PREPARED_READS');
+            $this->reusePreparedReads = self::fastPathEnabled($config, 'prepared_reads', 'FASTLARA_PREPARED_READS', Env::get('LARAVEL_OCTANE', false) ? true : false);
             $this->reusePreparedJoins = $this->reusePreparedReads ||
                 self::fastPathEnabled($config, 'join_statements', 'FASTLARA_JOIN_STATEMENTS');
 
@@ -599,9 +599,9 @@ class Connection implements ConnectionInterface
     /**
      * Resolve a FastLara fast path flag from the connection configuration, falling back to the environment.
      */
-    private static function fastPathEnabled(array $config, string $key, string $environmentKey): bool
+    private static function fastPathEnabled(array $config, string $key, string $environmentKey, bool $default = false): bool
     {
-        return in_array($config[$key] ?? Env::get($environmentKey, false), [true, 1, '1'], true);
+        return in_array($config[$key] ?? Env::get($environmentKey, $default), [true, 1, '1'], true);
     }
 
     /**

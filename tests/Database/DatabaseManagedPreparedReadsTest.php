@@ -66,6 +66,34 @@ class DatabaseManagedPreparedReadsTest extends TestCase
         }
     }
 
+    public function testPreparedReadsAreOnByDefaultUnderOctaneUnlessDisabled()
+    {
+        $key = 'LARAVEL_OCTANE';
+        $previousEnv = $_ENV[$key] ?? null;
+        $previousServer = $_SERVER[$key] ?? null;
+        $_ENV[$key] = $_SERVER[$key] = '1';
+
+        try {
+            $factory = new ConnectionFactory(new Container);
+            $base = ['driver' => 'sqlite', 'database' => ':memory:', 'prefix' => ''];
+
+            $this->assertTrue($factory->make($base)->wantsPreparedReads());
+            $this->assertFalse($factory->make($base + ['prepared_reads' => false])->wantsPreparedReads());
+
+            unset($_ENV[$key], $_SERVER[$key]);
+
+            $this->assertFalse($factory->make($base)->wantsPreparedReads());
+        } finally {
+            foreach (['_ENV' => $previousEnv, '_SERVER' => $previousServer] as $name => $value) {
+                if ($value === null) {
+                    unset($GLOBALS[$name][$key]);
+                } else {
+                    $GLOBALS[$name][$key] = $value;
+                }
+            }
+        }
+    }
+
     public function testPreparedReadLimitDefaultsToSixteenAndIsConfigurable()
     {
         $factory = new ConnectionFactory(new Container);
