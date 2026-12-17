@@ -173,6 +173,19 @@ One core for FrankenPHP, `/api/hello`, 32 connections, no JIT:
 
 So a bare PHP script is about 3 times faster than the framework kernel and about 7 times faster than Octane. The server and PHP's request handling already take 83 µs before any application code runs. Of the roughly 150 µs the kernel adds, routing, the global middleware stack and terminate each take 15 to 35 µs, and a CPU profile shows no single call above 6 percent. Octane adds about 350 µs on top. In-process, with a null client so that nothing else is measured, a request through Octane's worker takes about 355 µs against about 137 µs for the kernel alone. Dropping every request listener except the request swap takes it to 187 µs, so the listeners cost about 190 µs: the 21 `GiveNewApplicationInstanceTo*` listeners about 120 µs (most of that is freeing the previous request's application copy, which cannot be avoided), the `Flush*` listeners about 65 µs, and the four listeners for packages that are not installed about 18 µs. Calling Octane's own listeners directly instead of resolving them from the container on every dispatch saves about 9 to 25 µs per request (about 4 percent). The rest is the work the listeners do to keep requests isolated from each other.
 
+### What to remove or change in your application
+
+These need no framework change and each one removes work that every request pays for. The figures are the ones measured above.
+
+- **Global middleware you do not use.** Each one costs about 4 µs. A JSON API that never reads form input can drop `TrimStrings`, `ConvertEmptyStringsToNull` and `ValidatePostSize`, and `HandleCors` if it serves one origin.
+- **Octane listeners you do not need.** The list is `octane.listeners` in `config/octane.php`. The `Flush*` listeners cost about 65 µs together, and the four listeners for Livewire, Inertia, Scout and Socialite about 18 µs. Remove the ones for features your application does not use. Keep the `GiveNewApplicationInstanceTo*` listeners and `GiveNewRequestInstanceToApplication`, because they keep requests apart.
+- **`octane.refresh_route_containers` set to `false`** when you have many routes and do not run routes you fetched from the route collection yourself.
+- **Cached routes, config and events** (`route:cache`, `config:cache`, `event:cache`).
+- **`app.maintenance.cache_seconds`** in a long-running worker, about 7 µs per request.
+- **Array, Redis or database sessions** instead of files for pages that render Blade.
+- **`with()` and selected columns** for related data, and `cursor()`, `lazy()` or `chunk()` for large result sets.
+- **Plain `@include` or inline markup** where a component adds nothing, since each component costs about 8 to 14 µs.
+
 ### PHP 8.6
 
 The full unit suite (every non-integration directory) was run on PHP 8.6.0 for both trees. Each ran 545 failing tests, all environmental (no Redis server, AWS, Mercure, root user and similar), and none fail only on FastLara. In-process CPU per request on PHP 8.6.0 (ZTS build bundled with FrankenPHP, OPcache on, one core, array sessions), upstream Laravel 13.47 against current FastLara:
