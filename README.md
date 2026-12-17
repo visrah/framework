@@ -161,6 +161,18 @@ CPU time per call in microseconds on 1,000 array rows (collections) or a MySQL t
 
 On the Octane side, `visrah/octane` has a new `octane.refresh_route_containers` option (default `true`). Setting it to `false` skips the per-request loop that hands every route the new application instance, because the router already does that for the matched route when it dispatches. With 1,500 uncached routes and `/api/hello` on one core, three paired runs gave 1,230, 1,096 and 1,194 req/s with the loop and 1,416, 1,372 and 1,525 without it. With cached routes the loop is short and the gain is small. Keep it `true` if your code runs routes it fetched from the route collection itself.
 
+### Where the time goes compared with plain PHP
+
+One core for FrankenPHP, `/api/hello`, 32 connections, no JIT:
+
+| What runs | Req/s | Per request |
+| --- | ---: | ---: |
+| A plain PHP file in a FrankenPHP worker, echoing the JSON | 12,100 | 83 µs |
+| FastLara, HTTP kernel in a plain worker | 4,240 | 236 µs |
+| FastLara under Octane | about 1,700 | about 590 µs |
+
+So a bare PHP script is about 3 times faster than the framework kernel and about 7 times faster than Octane. The server and PHP's request handling already take 83 µs before any application code runs. Of the roughly 150 µs the kernel adds, routing, the global middleware stack and terminate each take 15 to 35 µs, and a CPU profile shows no single call above 6 percent. Octane adds about 350 µs on top. In-process, with a null client so that nothing else is measured, a request through Octane's worker takes about 355 µs against about 137 µs for the kernel alone. Dropping every request listener except the request swap takes it to 187 µs, so the listeners cost about 190 µs: the 21 `GiveNewApplicationInstanceTo*` listeners about 120 µs (most of that is freeing the previous request's application copy, which cannot be avoided), the `Flush*` listeners about 65 µs, and the four listeners for packages that are not installed about 18 µs. Calling Octane's own listeners directly instead of resolving them from the container on every dispatch saves about 9 to 25 µs per request (about 4 percent). The rest is the work the listeners do to keep requests isolated from each other.
+
 ### PHP 8.6
 
 The full unit suite (every non-integration directory) was run on PHP 8.6.0 for both trees. Each ran 545 failing tests, all environmental (no Redis server, AWS, Mercure, root user and similar), and none fail only on FastLara. In-process CPU per request on PHP 8.6.0 (ZTS build bundled with FrankenPHP, OPcache on, one core, array sessions), upstream Laravel 13.47 against current FastLara:
@@ -171,7 +183,7 @@ The full unit suite (every non-integration directory) was run on PHP 8.6.0 for b
 | 404 (µs) | 343 | 157 | 239 | 95 |
 | Blade page, 40 components (µs) | 3,499 | 1,952 | 3,011 | 1,634 |
 
-Tracing JIT showed no wrong results or crashes on 8.6 in these runs. Under Octane on FrankenPHP (one core, two workers, `/api/hello`), `opcache.jit=tracing` gave 1,618 and 1,486 req/s against 1,170 and 1,182 without JIT; `opcache.jit=function` was slower than no JIT (1,111 and 1,058). A 100 second run with tracing JIT served 128,295 requests with no errors, p99 46 ms and workers at about 120 to 150 MB. The ZTS build is slower than the NTS 8.3 figures above, so compare columns within this table only. Test JIT on your own application before turning it on.
+Tracing JIT showed no wrong results or crashes on 8.6 in these runs. Under Octane on FrankenPHP (one core, two workers, `/api/hello`), `opcache.jit=tracing` gave 1,618 and 1,486 req/s against 1,170 and 1,182 without JIT; `opcache.jit=function` was slower than no JIT (1,111 and 1,058). A 100 second run with tracing JIT served 128,295 requests with no errors, p99 46 ms and workers at about 120 to 150 MB. A plain FrankenPHP worker running the HTTP kernel (no Octane) showed no gain from tracing JIT in a later run: 3,817 and 3,622 req/s against 4,234 and 4,253 without it, so treat the Octane gain as unconfirmed. The ZTS build is slower than the NTS 8.3 figures above, so compare columns within this table only. Test JIT on your own application before turning it on.
 - Set `opcache.validate_timestamps=0` in production and run `config:cache`, `route:cache`, `event:cache` and `view:cache`.
 - Avoid file sessions on a busy server. Use cookie or Redis sessions, or stateless API routes.
 - Do not check a bcrypt password on every request. A cost 12 check takes about 200 ms. Use a fast hash for API tokens.
