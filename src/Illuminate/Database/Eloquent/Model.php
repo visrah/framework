@@ -779,7 +779,12 @@ abstract class Model implements Arrayable, ArrayAccess, CanBeEscapedWhenCastToSt
         static::$globalScopes = [];
 
         self::flushHydrationTemplates();
-        Builder::flushHydrationMode();
+
+        // The hydration mode is only cached once the Eloquent builder has been loaded, and
+        // naming it here would otherwise load it, and its traits, for every request.
+        if (class_exists(Builder::class, false)) {
+            Builder::flushHydrationMode();
+        }
     }
 
     /**
