@@ -644,6 +644,39 @@ class ComponentAttributeBag implements Arrayable, ArrayAccess, IteratorAggregate
     }
 
     /**
+     * Split the attributes for a component's @props declaration.
+     *
+     * Returns the variable assignments the view has to make (attribute values
+     * for declared props first, then the defaults), the attribute bag without
+     * the declared props, and the names of the attributes that remain.
+     *
+     * @param  array<array-key, mixed>  $props
+     * @return array{0: list<array{0: string|int, 1: mixed}>, 1: static, 2: list<string|int>}
+     */
+    public static function resolveProps(self $attributes, array $props)
+    {
+        $propNames = static::extractPropNames($props);
+        $assign = [];
+        $rest = [];
+
+        foreach ($attributes->all() as $key => $value) {
+            if (in_array($key, $propNames)) {
+                $assign[] = [$key, $value];
+            } else {
+                $rest[$key] = $value;
+            }
+        }
+
+        foreach ($props as $key => $default) {
+            if (is_string($key)) {
+                $assign[] = [$key, $default];
+            }
+        }
+
+        return [$assign, new self($rest), array_keys($rest)];
+    }
+
+    /**
      * Get content as a string of HTML.
      *
      * @return string

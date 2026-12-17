@@ -155,6 +155,12 @@ CPU time per call in microseconds on 1,000 array rows (collections) or a MySQL t
 
 `map`, `filter`, `reduce`, `each`, `chunk` and the lazy collection pipelines were already as fast as PHP closures allow, and show no difference from upstream. Every changed method was compared with upstream on mixed values (numeric strings, null, booleans, enums, objects) and returns the same results.
 
+### Blade `@props` and Octane route containers
+
+The compiled code behind `@props` used to loop over the attributes, call `get_defined_vars()` and evaluate the props array twice for every component render. It now makes one static call that returns the assignments, so a component with `@props` costs far less. A Blade page with 40 anonymous components that declare `@props` went from about 1,700 µs to about 1,090 µs of CPU per request (in-process, array sessions). Rendered HTML is identical, and the variable rules (scope variables win, kebab-case attributes, props removed from `$attributes`) are covered by tests that also pass on the old implementation. Compiled views from earlier versions keep working, because the old helper methods are unchanged.
+
+On the Octane side, `visrah/octane` has a new `octane.refresh_route_containers` option (default `true`). Setting it to `false` skips the per-request loop that hands every route the new application instance, because the router already does that for the matched route when it dispatches. With 1,500 uncached routes and `/api/hello` on one core, three paired runs gave 1,230, 1,096 and 1,194 req/s with the loop and 1,416, 1,372 and 1,525 without it. With cached routes the loop is short and the gain is small. Keep it `true` if your code runs routes it fetched from the route collection itself.
+
 ### PHP 8.6
 
 The full unit suite (every non-integration directory) was run on PHP 8.6.0 for both trees. Each ran 545 failing tests, all environmental (no Redis server, AWS, Mercure, root user and similar), and none fail only on FastLara. In-process CPU per request on PHP 8.6.0 (ZTS build bundled with FrankenPHP, OPcache on, one core, array sessions), upstream Laravel 13.47 against current FastLara:
