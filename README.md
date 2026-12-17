@@ -133,6 +133,28 @@ An earlier version of this page claimed 8.3x higher throughput in a Chirper benc
 - Use a persistent worker (Octane with FrankenPHP or Swoole) for high request rates. A fresh PHP-FPM request costs about 1.1 ms in boot work alone, even with every cache warm, so it cannot reach 1,000 requests per second on one core.
 - Do not enable `opcache.jit=tracing` on PHP 8.3.6, with FastLara or with Laravel. That PHP version has an engine bug in tracing JIT that can leave a local variable undefined after a recursive call, and a second one that can crash the process. Both were reproduced in small scripts that contain no framework code. Run without JIT, or test `opcache.jit=function` carefully. Check PHP 8.4 and later yourself before using JIT there.
 
+### Collections, cursors and queries
+
+CPU time per call in microseconds on 1,000 array rows (collections) or a MySQL table (queries), PHP 8.3.6, one core, best of three runs, upstream Laravel 13.47 against current FastLara:
+
+| Call | Laravel | FastLara |
+| --- | ---: | ---: |
+| `where('g', '>', 5)` | 823 | 132 |
+| `contains('id', 999)` | 780 | 106 |
+| `pluck('name', 'id')` | 309 | 56 |
+| `sortBy('v')` | 291 | 135 |
+| `sortBy([['g', 'asc'], ['v', 'desc']])` | 11,255 | 1,689 |
+| `groupBy('g')` | 355 | 134 |
+| `sum('v')` / `avg('v')` | 302 / 335 | 93 / 85 |
+| `unique('name')` | 585 | 255 |
+| `User::limit(50)->get()` | 505 | 169 |
+| `limit(20)->with('posts')->get()` | 9,335 | 1,978 |
+| `cursor()` over 200 rows | 2,549 | 687 |
+| `lazy(50)` over 200 rows | 2,515 | 822 |
+| `chunk(50)` over 200 rows | 2,084 | 681 |
+
+`map`, `filter`, `reduce`, `each`, `chunk` and the lazy collection pipelines were already as fast as PHP closures allow, and show no difference from upstream. Every changed method was compared with upstream on mixed values (numeric strings, null, booleans, enums, objects) and returns the same results.
+
 ### PHP 8.6
 
 The full unit suite (every non-integration directory) was run on PHP 8.6.0 for both trees. Each ran 545 failing tests, all environmental (no Redis server, AWS, Mercure, root user and similar), and none fail only on FastLara. In-process CPU per request on PHP 8.6.0 (ZTS build bundled with FrankenPHP, OPcache on, one core, array sessions), upstream Laravel 13.47 against current FastLara:

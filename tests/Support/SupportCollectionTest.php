@@ -6665,6 +6665,50 @@ class SupportCollectionTest extends TestCase
             [LazyCollection::class],
         ];
     }
+
+    public function testSortByManyKeepsKeysDirectionsAndStability()
+    {
+        $c = new Collection([
+            'a' => ['g' => 1, 'n' => 'b', 'o' => (object) ['k' => 2]],
+            'b' => ['g' => 0, 'n' => 'a', 'o' => (object) ['k' => 2]],
+            'c' => ['g' => 1, 'n' => 'a', 'o' => (object) ['k' => 3]],
+            'd' => ['g' => 1, 'n' => 'b', 'o' => (object) ['k' => 1]],
+        ]);
+
+        $this->assertSame(['b', 'c', 'a', 'd'], $c->sortBy([['g', 'asc'], ['n', 'asc']])->keys()->all());
+        $this->assertSame(['a', 'd', 'c', 'b'], $c->sortBy([['g', 'desc'], ['n', 'desc']])->keys()->all());
+        $this->assertSame(['c', 'b', 'a', 'd'], $c->sortBy([['o.k', 'desc'], fn ($x, $y) => $x['g'] <=> $y['g']])->keys()->all());
+        $this->assertSame(['a', 'd', 'c', 'b'], $c->sortByDesc(['g', 'n'])->keys()->all());
+    }
+
+    public function testWhereAndContainsWithPlainKeysOnArraysAndObjects()
+    {
+        $c = new Collection([['k' => 1], ['k' => '1'], ['k' => null], ['x' => 1], (object) ['k' => 1], (object) ['k' => null], (object) []]);
+
+        $this->assertSame([0, 1, 4], $c->where('k', 1)->keys()->all());
+                $this->assertSame([2, 3, 5, 6], $c->where('k', '!=', 1)->keys()->all());
+        $this->assertTrue($c->contains('k', 1));
+        $this->assertFalse($c->contains('k', 2));
+    }
+
+    public function testUniqueUsesLooseComparisonForMixedAndNumericStrings()
+    {
+        $this->assertSame([0, 2], (new Collection([['v' => '1'], ['v' => '01'], ['v' => 'abc']]))->unique('v')->keys()->all());
+        $this->assertSame([0, 3], (new Collection([['v' => 1], ['v' => 1], ['v' => 1], ['v' => 2]]))->unique('v')->keys()->all());
+        $this->assertSame([0, 1], (new Collection([['v' => 1], ['v' => 'a'], ['v' => '1'], ['v' => 'a']]))->unique('v')->keys()->all());
+        $this->assertSame([0, 1, 3], (new Collection(['a', 'b', 'a', 'c', 'b']))->unique(fn ($x) => $x)->keys()->all());
+    }
+
+    public function testGroupByAndPluckKeepPreservedKeys()
+    {
+        $c = new Collection([5 => ['g' => 'x', 'v' => 1], 7 => ['g' => 'y', 'v' => 2], 9 => ['g' => 'x', 'v' => 3]]);
+
+        $this->assertSame(['x' => [0 => 1, 1 => 3], 'y' => [0 => 2]], $c->groupBy('g')->map->pluck('v')->toArray());
+        $this->assertSame(['x' => [5, 9], 'y' => [7]], $c->groupBy('g', true)->map->keys()->toArray());
+        $this->assertSame([1 => 1, 2 => 2, 3 => 3], $c->pluck('v', 'v')->all());
+        $this->assertSame(1.5, (new Collection([['v' => 1], ['v' => 2], ['v' => null]]))->avg('v'));
+        $this->assertSame(3, (new Collection([['v' => 1], ['v' => 2]]))->sum('v'));
+    }
 }
 
 class TestSupportCollectionHigherOrderItem
