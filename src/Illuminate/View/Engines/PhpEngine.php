@@ -16,6 +16,13 @@ class PhpEngine implements Engine
     protected $files;
 
     /**
+     * The compiled paths this engine has already evaluated successfully.
+     *
+     * @var array<string, true>
+     */
+    protected $evaluatedPaths = [];
+
+    /**
      * Create a new file engine instance.
      */
     public function __construct(Filesystem $files)
@@ -51,8 +58,18 @@ class PhpEngine implements Engine
         // flush out any stray output that might get out before an error occurs or
         // an exception is thrown. This prevents any partial views from leaking.
         try {
-            $this->files->getRequire($path, $data);
+            // A path that was evaluated before in this process skips the existence check;
+            // if the file has been removed since, the include fails and is handled below.
+            if (isset($this->evaluatedPaths[$path]) && $this->files::class === Filesystem::class) {
+                $this->files->requireKnownFile($path, $data);
+            } else {
+                $this->files->getRequire($path, $data);
+
+                $this->evaluatedPaths[$path] = true;
+            }
         } catch (Throwable $e) {
+            unset($this->evaluatedPaths[$path]);
+
             $this->handleViewException($e, $obLevel);
         }
 

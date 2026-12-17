@@ -148,6 +148,20 @@ class Filesystem
     }
 
     /**
+     * Get the returned value of a file that is already known to exist.
+     *
+     * Unlike getRequire, this does not check that the file exists first, so the caller
+     * must be prepared for the include to fail the way a plain require would.
+     *
+     * @param  string  $path
+     * @return mixed
+     */
+    public function requireKnownFile($path, array $data = [])
+    {
+        return self::requireFile($path, $data);
+    }
+
+    /**
      * Require the given file in an isolated static scope.
      *
      * @param  string  $__path
