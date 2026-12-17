@@ -98,6 +98,8 @@ Octane's 40 `RequestReceived` listeners cost about 240 µs per request on hello,
 
 A bare FrankenPHP worker that returns a fixed string reaches about 15,000 req/s on the same core.
 
+A Blade page that extends a layout, renders 40 anonymous components with `@props`, a 40-row `@include` loop and a navigation loop (array sessions, in process, PHP CPU per request) took about 3,200 µs on Laravel 13.x, about 2,000 µs on the earlier FastLara release and about 1,650 µs now. With file sessions the same page is much slower, because the file session handler scans the whole session directory for expired sessions on a share of requests, and the cost grows with the number of session files.
+
 Octane itself costs a lot per request here. The same application in a plain FrankenPHP worker (boot once, then `Kernel::handle()` for each request, no Octane) on the same core gave:
 
 | Route | Laravel 13.x (`bc2c3c7`) | FastLara |
